@@ -1,6 +1,6 @@
 # Oxide vs Splash benchmark
 
-- timestamp: 2026-12-27T11:20:41+0200
+- timestamp: 2026-12-27T16:54:14+0200
 - prompt: `prompts/review-find-issues-go.md` sha256 `c7e8a897f6c6263e535c7e7f80c6a93c57e7f8a5c80695ba593dd480e9c4365c` (1654 chars)
 - max_tokens: 256, reasoning_effort: xhigh, temperature: 0.0
 - cold: 3 fresh servers per engine; hot: 3 repeated identical requests after one warmup
@@ -18,75 +18,52 @@
 
 | Engine | Condition | Median PP (tok/s) | Median TG (tok/s) | Median TTFT (ms) | Median cached | RSS GiB | Peak RSS GiB | Phys GiB | Peak Phys GiB | Metal GiB | Peak Metal GiB |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| oxide | cold | 1436.1 | 163.1 | 367.0 | - | - | - | - | - | 22.97 | 22.97 |
-| oxide | hot | 0.0 | 169.7 | 3.0 | - | - | - | - | - | 22.97 | 22.97 |
-| splash | cold | 1426.4 | 157.1 | 368.1 | 0 | - | - | - | - | 21.41 | 21.41 |
-| splash | hot | 473.9 | 155.3 | 27.4 | 512 | - | - | - | - | 21.45 | 21.45 |
+| oxide | cold | 1503.6 | 179.6 | 350.8 | - | 2.23 | 2.23 | 24.40 | 24.40 | 22.97 | 22.97 |
+| oxide | hot | 0.0 | 184.6 | 3.0 | - | 2.25 | 2.25 | 24.40 | 24.40 | 22.97 | 22.97 |
+| splash | cold | 1431.1 | 163.8 | 366.8 | 0 | 2.84 | 2.84 | 22.74 | 22.74 | 21.41 | 21.41 |
+| splash | hot | 469.7 | 159.7 | 27.7 | 512 | 2.87 | 2.87 | 22.80 | 22.80 | 21.45 | 21.45 |
 
 | Engine | Condition | Run | PP (tok/s) | TG (tok/s) | TTFT (ms) | cached | wall (ms) | RSS GiB | Peak RSS GiB | Phys GiB | Peak Phys GiB | Metal GiB | Peak Metal GiB |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| oxide | cold | 0 | 1413.6 | 165.4 | 373.3 | - | 1973.2 | - | - | - | - | 22.97 | 22.97 |
-| oxide | cold | 1 | 1442.1 | 163.1 | 365.7 | - | 1994.7 | - | - | - | - | 22.97 | 22.97 |
-| oxide | cold | 2 | 1436.1 | 163.1 | 367.0 | - | 1975.8 | - | - | - | - | 22.97 | 22.97 |
-| oxide | hot | warmup | 1426.9 | 165.3 | 369.6 | - | 1980.5 | - | - | - | - | 22.97 | 22.97 |
-| oxide | hot | 0 | 0.0 | 169.7 | 4.2 | - | 1514.3 | - | - | - | - | 22.97 | 22.97 |
-| oxide | hot | 1 | 0.0 | 169.9 | 3.0 | - | 1511.5 | - | - | - | - | 22.97 | 22.97 |
-| oxide | hot | 2 | 0.0 | 168.4 | 2.4 | - | 1525.4 | - | - | - | - | 22.97 | 22.97 |
-| splash | cold | 0 | 1476.9 | 157.1 | 355.5 | 0 | 1982.6 | - | - | - | - | 21.41 | 21.41 |
-| splash | cold | 1 | 1402.5 | 163.7 | 374.3 | 0 | 1937.4 | - | - | - | - | 21.41 | 21.41 |
-| splash | cold | 2 | 1426.4 | 154.0 | 368.1 | 0 | 2030.0 | - | - | - | - | 21.41 | 21.41 |
-| splash | hot | warmup | 1427.1 | 164.4 | 367.9 | 0 | 1923.7 | - | - | - | - | 21.41 | 21.41 |
-| splash | hot | 0 | 474.3 | 148.6 | 27.4 | 512 | 1748.2 | - | - | - | - | 21.43 | 21.43 |
-| splash | hot | 1 | 473.9 | 155.3 | 27.4 | 512 | 1674.2 | - | - | - | - | 21.45 | 21.45 |
-| splash | hot | 2 | 462.9 | 159.5 | 28.1 | 512 | 1632.8 | - | - | - | - | 21.47 | 21.47 |
+| oxide | cold | 0 | 1503.4 | 175.5 | 350.9 | - | 1966.7 | 2.21 | 2.21 | 24.39 | 24.39 | 22.97 | 22.97 |
+| oxide | cold | 1 | 1510.9 | 179.6 | 349.2 | - | 1817.1 | 2.25 | 2.25 | 24.40 | 24.40 | 22.97 | 22.97 |
+| oxide | cold | 2 | 1503.6 | 180.8 | 350.8 | - | 1818.1 | 2.23 | 2.23 | 24.40 | 24.40 | 22.97 | 22.97 |
+| oxide | hot | warmup | 1507.4 | 180.5 | 349.7 | - | 1827.0 | 2.24 | 2.24 | 24.40 | 24.40 | 22.97 | 22.97 |
+| oxide | hot | 0 | 0.0 | 184.6 | 3.7 | - | 1392.9 | 2.25 | 2.25 | 24.40 | 24.40 | 22.97 | 22.97 |
+| oxide | hot | 1 | 0.0 | 185.0 | 3.0 | - | 1389.2 | 2.25 | 2.25 | 24.40 | 24.40 | 22.97 | 22.97 |
+| oxide | hot | 2 | 0.0 | 183.5 | 3.0 | - | 1400.1 | 2.25 | 2.25 | 24.40 | 24.40 | 22.97 | 22.97 |
+| splash | cold | 0 | 1431.1 | 164.6 | 366.8 | 0 | 1921.8 | 2.86 | 2.86 | 22.77 | 22.77 | 21.41 | 21.41 |
+| splash | cold | 1 | 1437.4 | 163.8 | 365.2 | 0 | 1926.1 | 2.84 | 2.84 | 22.74 | 22.74 | 21.41 | 21.41 |
+| splash | cold | 2 | 1415.8 | 160.7 | 370.8 | 0 | 1961.6 | 2.83 | 2.83 | 22.73 | 22.73 | 21.41 | 21.41 |
+| splash | hot | warmup | 1435.1 | 167.5 | 365.8 | 0 | 1892.4 | 2.86 | 2.86 | 22.76 | 22.76 | 21.41 | 21.41 |
+| splash | hot | 0 | 460.4 | 148.1 | 28.2 | 512 | 1754.1 | 2.86 | 2.86 | 22.78 | 22.78 | 21.43 | 21.43 |
+| splash | hot | 1 | 469.7 | 160.9 | 27.7 | 512 | 1619.6 | 2.87 | 2.87 | 22.80 | 22.80 | 21.45 | 21.45 |
+| splash | hot | 2 | 470.0 | 159.7 | 27.7 | 512 | 1628.7 | 2.87 | 2.87 | 22.82 | 22.82 | 21.47 | 21.47 |
 
 ## Run-to-run spread (max - min) / median
 
 | Scope | Min | Median | Max | Spread |
 |---|---:|---:|---:|---:|
 | oxide.cold.metal_bytes | 24659492864.00 | 24659492864.00 | 24659492864.00 | 0.00% |
-| oxide.cold.pp_tps | 1413.60 | 1436.10 | 1442.10 | 1.98% |
-| oxide.cold.tg_tps | 163.10 | 163.10 | 165.40 | 1.41% |
-| oxide.cold.ttft_ms | 365.70 | 367.00 | 373.30 | 2.07% |
+| oxide.cold.physical_footprint_bytes | 26183202256.00 | 26199717280.00 | 26200421864.00 | 0.07% |
+| oxide.cold.pp_tps | 1503.40 | 1503.60 | 1510.90 | 0.50% |
+| oxide.cold.rss_bytes | 2376024064.00 | 2391130112.00 | 2418327552.00 | 1.77% |
+| oxide.cold.tg_tps | 175.50 | 179.60 | 180.80 | 2.95% |
+| oxide.cold.ttft_ms | 349.20 | 350.80 | 350.90 | 0.48% |
 | oxide.hot.metal_bytes | 24659492864.00 | 24659492864.00 | 24659492864.00 | 0.00% |
-| oxide.hot.tg_tps | 168.40 | 169.70 | 169.90 | 0.88% |
-| oxide.hot.ttft_ms | 2.40 | 3.00 | 4.20 | 60.00% |
+| oxide.hot.physical_footprint_bytes | 26202649944.00 | 26202715480.00 | 26203010416.00 | 0.00% |
+| oxide.hot.rss_bytes | 2411544576.00 | 2411610112.00 | 2411790336.00 | 0.01% |
+| oxide.hot.tg_tps | 183.50 | 184.60 | 185.00 | 0.81% |
+| oxide.hot.ttft_ms | 3.00 | 3.00 | 3.70 | 23.33% |
 | splash.cold.metal_bytes | 22986162176.00 | 22986162176.00 | 22986162176.00 | 0.00% |
-| splash.cold.pp_tps | 1402.49 | 1426.36 | 1476.92 | 5.22% |
-| splash.cold.tg_tps | 154.02 | 157.11 | 163.73 | 6.18% |
-| splash.cold.ttft_ms | 355.47 | 368.07 | 374.33 | 5.13% |
+| splash.cold.physical_footprint_bytes | 24409285344.00 | 24419951328.00 | 24443855608.00 | 0.14% |
+| splash.cold.pp_tps | 1415.83 | 1431.11 | 1437.45 | 1.51% |
+| splash.cold.rss_bytes | 3037626368.00 | 3048554496.00 | 3073900544.00 | 1.19% |
+| splash.cold.tg_tps | 160.67 | 163.76 | 164.62 | 2.41% |
+| splash.cold.ttft_ms | 365.23 | 366.85 | 370.81 | 1.52% |
 | splash.hot.metal_bytes | 23006871552.00 | 23027580928.00 | 23048290304.00 | 0.18% |
-| splash.hot.pp_tps | 462.93 | 473.92 | 474.28 | 2.39% |
-| splash.hot.tg_tps | 148.58 | 155.32 | 159.49 | 7.03% |
-| splash.hot.ttft_ms | 27.41 | 27.43 | 28.08 | 2.45% |
-
-## Validation failures
-
-- oxide cold run 0: missing rss_bytes
-- oxide cold run 0: missing physical_footprint_bytes
-- oxide cold run 1: missing rss_bytes
-- oxide cold run 1: missing physical_footprint_bytes
-- oxide cold run 2: missing rss_bytes
-- oxide cold run 2: missing physical_footprint_bytes
-- oxide hot run warmup: missing rss_bytes
-- oxide hot run warmup: missing physical_footprint_bytes
-- oxide hot run 0: missing rss_bytes
-- oxide hot run 0: missing physical_footprint_bytes
-- oxide hot run 1: missing rss_bytes
-- oxide hot run 1: missing physical_footprint_bytes
-- oxide hot run 2: missing rss_bytes
-- oxide hot run 2: missing physical_footprint_bytes
-- splash cold run 0: missing rss_bytes
-- splash cold run 0: missing physical_footprint_bytes
-- splash cold run 1: missing rss_bytes
-- splash cold run 1: missing physical_footprint_bytes
-- splash cold run 2: missing rss_bytes
-- splash cold run 2: missing physical_footprint_bytes
-- splash hot run warmup: missing rss_bytes
-- splash hot run warmup: missing physical_footprint_bytes
-- splash hot run 0: missing rss_bytes
-- splash hot run 0: missing physical_footprint_bytes
-- splash hot run 1: missing rss_bytes
-- splash hot run 1: missing physical_footprint_bytes
-- splash hot run 2: missing rss_bytes
-- splash hot run 2: missing physical_footprint_bytes
+| splash.hot.physical_footprint_bytes | 24460731152.00 | 24481620752.00 | 24502346512.00 | 0.17% |
+| splash.hot.pp_tps | 460.37 | 469.69 | 470.03 | 2.06% |
+| splash.hot.rss_bytes | 3075866624.00 | 3080732672.00 | 3085565952.00 | 0.31% |
+| splash.hot.tg_tps | 148.10 | 159.71 | 160.89 | 8.00% |
+| splash.hot.ttft_ms | 27.66 | 27.68 | 28.24 | 2.10% |

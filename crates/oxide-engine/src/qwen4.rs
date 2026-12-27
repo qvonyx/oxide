@@ -899,7 +899,7 @@ impl HostQuant {
         let workers = std::thread::available_parallelism()
             .map_or(4, std::num::NonZeroUsize::get)
             .min(ids.len())
-            .min(16)
+            .min(4)
             .max(1);
         let chunk_rows = ids.len().div_ceil(workers);
         std::thread::scope(|scope| {
@@ -4738,6 +4738,46 @@ impl Qwen4Model {
         }
         self.logits.clone_from(&logits);
         Ok((logits, taps))
+    }
+
+    /// Prefills one chunk while leaving its tapped rows on device.
+    ///
+    /// # Errors
+    /// As [`Qwen4Model::prefill_taps_window`].
+    pub fn prefill_taps_window_deferred(
+        &mut self,
+        tokens: &[u32],
+        keep: usize,
+    ) -> Result<(Vec<f32>, Option<(usize, usize)>)> {
+        if self.tap_layers().is_empty() || tokens.len() > crate::qwen4_gpu::PREFILL_BATCH {
+            let (logits, _) = self.prefill_taps_window(tokens, keep)?;
+            return Ok((logits, None));
+        }
+        let gpu = self
+            .gpu
+            .as_mut()
+            .map_err(|error| Qwen4Error::Config(error.clone()))?;
+        let logits = gpu.forward_batch_taps_deferred(tokens)?;
+        self.logits.clone_from(&logits);
+        let start = tokens.len().saturating_sub(keep);
+        Ok((logits, Some((tokens.len(), start))))
+    }
+
+    /// Reads the tapped rows left on device by [`Self::prefill_taps_window_deferred`].
+    ///
+    /// # Errors
+    /// As [`Qwen4Model::prefill`].
+    #[allow(clippy::type_complexity)]
+    pub fn read_prefill_taps_window(
+        &self,
+        rows: usize,
+        start: usize,
+    ) -> Result<Vec<Vec<Vec<f32>>>> {
+        let gpu = self
+            .gpu
+            .as_ref()
+            .map_err(|error| Qwen4Error::Config(error.clone()))?;
+        gpu.read_batch_taps_window(rows, start, rows)
     }
 
     /// Layers whose attention input the plan copies.

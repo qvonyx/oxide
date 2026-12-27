@@ -57,7 +57,7 @@ fn prefill_row_class(rows: usize) -> usize {
 }
 
 /// Rows one batched prefill plan covers.
-pub(crate) const PREFILL_BATCH: usize = 4096;
+pub const PREFILL_BATCH: usize = 4096;
 /// Bytes per KV cache element: half-precision storage.
 pub(crate) const KV_ELEMENT_BYTES: usize = 2;
 /// Bytes per pooled QSA indexer key: half-precision storage.
@@ -3181,6 +3181,28 @@ impl Qwen4Gpu {
         Ok((logits, taps))
     }
 
+    /// One batch chunk whose tapped rows stay on device until read.
+    ///
+    /// # Errors
+    /// Same conditions as [`Self::forward_batch`].
+    pub fn forward_batch_taps_deferred(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.forward_chunk(tokens, false)
+    }
+
+    /// Copies a deferred tap row range from the last batch chunk.
+    ///
+    /// # Errors
+    /// Returns an error when no batch plan or tap buffer exists.
+    #[allow(clippy::type_complexity)]
+    pub fn read_batch_taps_window(
+        &self,
+        rows: usize,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<Vec<Vec<f32>>>> {
+        self.read_taps_range(false, rows, start, end)
+    }
+
     /// One batch chunk plus only its last `keep` tapped rows.
     ///
     /// # Errors
@@ -3554,23 +3576,43 @@ impl Qwen4Gpu {
                 self.prepare_ple_rows(tokens, emb, config.ple_embed)?;
             }
             ple_time = ple_mark.elapsed();
-            let second = queue.command_buffer()?;
+            let rest = &self.batch_steps[split..];
+            let chunk_steps = 128usize;
+            let mut commands = Vec::with_capacity(rest.len().div_ceil(chunk_steps) + 1);
+            commands.push(first);
             let second_start = std::time::Instant::now();
-            {
-                let encoder = second.compute()?;
-                self.encode_steps(&encoder, &self.batch_steps[split..])?;
+            let mut commit2 = commit1;
+            let mut offset = 0usize;
+            while offset < rest.len() {
+                let end = (offset + chunk_steps).min(rest.len());
+                let command = queue.command_buffer()?;
+                {
+                    let encoder = command.compute()?;
+                    self.encode_steps(&encoder, &rest[offset..end])?;
+                }
+                command.commit();
+                if offset == 0 {
+                    commit2 = wait_start.elapsed();
+                }
+                commands.push(command);
+                offset = end;
             }
             encode += second_start.elapsed().as_secs_f64();
-            second.commit();
-            let commit2 = wait_start.elapsed();
-            second.wait_until_completed();
+            let last = commands.last().ok_or_else(|| Qwen4Error::Config("empty prefill command".into()))?;
+            last.wait_until_completed();
             let wait_second = wait_start.elapsed();
             wait = wait_start.elapsed().as_secs_f64();
-            first.wait_until_completed();
-            first.check()?;
-            second.check()?;
-            let first_gpu = first.gpu_seconds();
-            let second_gpu = second.gpu_seconds();
+            let mut first_gpu = 0.0f64;
+            let mut second_gpu = 0.0f64;
+            for (index, command) in commands.iter().enumerate() {
+                command.wait_until_completed();
+                command.check()?;
+                if index == 0 {
+                    first_gpu = command.gpu_seconds();
+                } else {
+                    second_gpu += command.gpu_seconds();
+                }
+            }
             if timing {
                 eprintln!(
                     "split steps={}+{} encode_total={:.3}ms commit1={:.3}ms ple={:.3}ms gap_after_ple={:.3}ms commit2={:.3}ms wait_done={:.3}ms first_gpu={:.3}ms second_gpu={:.3}ms",

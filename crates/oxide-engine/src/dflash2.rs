@@ -2603,7 +2603,7 @@ impl Dflash2Draft {
         const POSITIONS: usize = BLOCK - 1;
         const MAX_ROWS: usize = 16;
         const MAX_DEPTH: usize = MAX_ROWS - 1;
-        let slope: f32 = 0.7;
+        let slope: f32 = 0.64;
         let children: usize = self.tree_children;
         let intercepts: [f32; POSITIONS] = [0.0, -0.35, -0.8, -0.75, -0.75, -0.85, -0.45];
         let rows_limit = max_rows.clamp(1, MAX_ROWS);

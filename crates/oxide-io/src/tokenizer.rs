@@ -637,10 +637,12 @@ impl Tokenizer {
             if skip_special && self.special_ids.contains(&id) {
                 continue;
             }
-            let token = self.id_to_token(id).ok_or(TokenizerError::UnknownId(id))?;
             if let Some(cached) = table.get(id as usize).and_then(Option::as_ref) {
                 bytes.extend_from_slice(cached);
-            } else if self.added_ids.contains(&id) {
+                continue;
+            }
+            let token = self.id_to_token(id).ok_or(TokenizerError::UnknownId(id))?;
+            if self.added_ids.contains(&id) {
                 bytes.extend_from_slice(token.as_bytes());
             } else if self.decode_byte_level {
                 for character in token.chars() {

@@ -195,21 +195,90 @@ def process_footprint_bytes(pid: int) -> int | None:
     return value if value > 0 else None
 
 
+def process_memory_bytes(pid: int) -> tuple[int | None, int | None]:
+    """Read one process resident size and physical footprint from libproc."""
+    if _LIBPROC is None:
+        return None, None
+    info = _RusageInfoV4()
+    if _LIBPROC.proc_pid_rusage(pid, RUSAGE_INFO_V4, ctypes.byref(info)) != 0:
+        return None, None
+    rss = int(info.ri_resident_size)
+    footprint = int(info.ri_phys_footprint)
+    return (rss or None), (footprint or None)
+
+
+def _setup_libproc_tree() -> None:
+    if _LIBPROC is None:
+        return
+    _LIBPROC.proc_listpids.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    _LIBPROC.proc_listpids.restype = ctypes.c_int
+    _LIBPROC.proc_pidinfo.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    _LIBPROC.proc_pidinfo.restype = ctypes.c_int
+
+
+_setup_libproc_tree()
+
+
 def process_tree_memory(root_pid: int) -> tuple[int | None, int | None]:
     """Sum resident pages and physical footprints over a process tree."""
-    output = subprocess.check_output(
-        ["ps", "-axo", "pid=,ppid=,rss="], text=True, stderr=subprocess.DEVNULL
-    )
+    try:
+        output = subprocess.check_output(
+            ["ps", "-axo", "pid=,ppid=,rss="], text=True, stderr=subprocess.DEVNULL
+        )
+    except (OSError, subprocess.CalledProcessError):
+        output = None
     processes = {}
     children = {}
-    for line in output.splitlines():
-        fields = line.split()
-        if len(fields) != 3:
+    if output is not None:
+        for line in output.splitlines():
+            fields = line.split()
+            if len(fields) != 3:
+                continue
+            pid, ppid, rss_kib = (int(value) for value in fields)
+            processes[pid] = rss_kib * 1024
+            children.setdefault(ppid, []).append(pid)
+        if root_pid not in processes:
+            return None, None
+        descendants = {root_pid}
+        pending = [root_pid]
+        while pending:
+            for child in children.get(pending.pop(), []):
+                if child not in descendants:
+                    descendants.add(child)
+                    pending.append(child)
+        rss = sum(processes[pid] for pid in descendants)
+        footprints = [process_footprint_bytes(pid) for pid in descendants]
+        if not footprints or any(value is None for value in footprints):
+            return rss, None
+        return rss, sum(footprints)
+    if _LIBPROC is None:
+        return None, None
+    buf = (ctypes.c_uint32 * 16384)()
+    size = _LIBPROC.proc_listpids(1, 0, ctypes.byref(buf), ctypes.sizeof(buf))
+    if size <= 0:
+        return None, None
+    pids = [int(buf[index]) for index in range(size // 4) if buf[index] > 0]
+    children = {}
+    bsd = ctypes.create_string_buffer(144)
+    for pid in pids:
+        if _LIBPROC.proc_pidinfo(pid, 3, 0, ctypes.byref(bsd), ctypes.sizeof(bsd)) < 20:
             continue
-        pid, ppid, rss_kib = (int(value) for value in fields)
-        processes[pid] = rss_kib * 1024
-        children.setdefault(ppid, []).append(pid)
-    if root_pid not in processes:
+        raw = bsd.raw
+        child_pid = int.from_bytes(raw[12:16], "little")
+        parent_pid = int.from_bytes(raw[16:20], "little")
+        children.setdefault(parent_pid, []).append(child_pid)
+    if root_pid not in pids:
         return None, None
     descendants = {root_pid}
     pending = [root_pid]
@@ -218,11 +287,18 @@ def process_tree_memory(root_pid: int) -> tuple[int | None, int | None]:
             if child not in descendants:
                 descendants.add(child)
                 pending.append(child)
-    rss = sum(processes[pid] for pid in descendants)
-    footprints = [process_footprint_bytes(pid) for pid in descendants]
-    if not footprints or any(value is None for value in footprints):
-        return rss, None
-    return rss, sum(footprints)
+    rss = 0
+    footprint = 0
+    for pid in descendants:
+        resident, phys = process_memory_bytes(pid)
+        if resident is None:
+            return None, None
+        rss += resident
+        if phys is None:
+            footprint = None
+        elif footprint is not None:
+            footprint += phys
+    return rss, footprint
 
 
 def process_tree_rss_bytes(root_pid: int) -> int | None:

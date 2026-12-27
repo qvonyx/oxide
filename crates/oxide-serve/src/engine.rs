@@ -42,8 +42,14 @@ pub type TapFrame = Vec<Vec<f32>>;
 /// Generated ids to text.
 pub type Decoder = Arc<dyn Fn(&[u32]) -> String + Send + Sync>;
 
+/// Tapped rows either returned directly or still resident on the model.
+enum TapWindow {
+    Ready(TapCapture),
+    Deferred { rows: usize, start: usize },
+}
+
 /// The slice of a model the scheduler drives.
-pub trait ChatModel {
+trait ChatModel {
     /// Clears conversation state.
     fn reset(&mut self);
     /// Clears what the next request reads; position-gated planes may stay.
@@ -82,6 +88,23 @@ pub trait ChatModel {
         _keep: usize,
     ) -> std::result::Result<(Vec<f32>, TapCapture), String> {
         self.prefill_taps(tokens)
+    }
+    /// Prefills while optionally leaving taps on device for late readback.
+    fn prefill_taps_window_windowed(
+        &mut self,
+        tokens: &[u32],
+        keep: usize,
+    ) -> std::result::Result<(Vec<f32>, TapWindow), String> {
+        self.prefill_taps_window(tokens, keep)
+            .map(|(logits, taps)| (logits, TapWindow::Ready(taps)))
+    }
+    /// Reads a deferred tap window from the last prefill.
+    fn read_prefill_taps_window(
+        &mut self,
+        _rows: usize,
+        _start: usize,
+    ) -> std::result::Result<TapCapture, String> {
+        Ok(Vec::new())
     }
     /// Forwards one token while capturing attention taps.
     fn forward_taps(
@@ -240,6 +263,30 @@ impl ChatModel for Qwen4Model {
         keep: usize,
     ) -> std::result::Result<(Vec<f32>, TapCapture), String> {
         Qwen4Model::prefill_taps_window(self, tokens, keep).map_err(|error| error.to_string())
+    }
+    fn prefill_taps_window_windowed(
+        &mut self,
+        tokens: &[u32],
+        keep: usize,
+    ) -> std::result::Result<(Vec<f32>, TapWindow), String> {
+        if tokens.len() > oxide_engine::qwen4_gpu::PREFILL_BATCH {
+            return Qwen4Model::prefill_taps_window(self, tokens, keep)
+                .map(|(logits, taps)| (logits, TapWindow::Ready(taps)))
+                .map_err(|error| error.to_string());
+        }
+        match Qwen4Model::prefill_taps_window_deferred(self, tokens, keep)
+            .map_err(|error| error.to_string())?
+        {
+            (logits, Some((rows, start))) => Ok((logits, TapWindow::Deferred { rows, start })),
+            (logits, None) => Ok((logits, TapWindow::Ready(Vec::new()))),
+        }
+    }
+    fn read_prefill_taps_window(
+        &mut self,
+        rows: usize,
+        start: usize,
+    ) -> std::result::Result<TapCapture, String> {
+        Qwen4Model::read_prefill_taps_window(self, rows, start).map_err(|error| error.to_string())
     }
     fn forward_taps(
         &mut self,
@@ -888,6 +935,7 @@ struct SlotEngine {
     deferred_prompt_logits: Option<Vec<f32>>,
     deferred_prefix_fed: bool,
     deferred_prefix_taps: Option<(usize, TapCapture)>,
+    deferred_prefix_window: Option<(usize, usize, usize)>,
     rollings: Vec<Checkpoint>,
     prefix_page_min: usize,
     prefix_page_spacing: usize,
@@ -1473,7 +1521,13 @@ impl SlotEngine {
             .proposer
             .as_ref()
             .map_or(0, |proposer| proposer.context_window());
-        let (logits, prefix_taps) = match self.prefill_model_window(prompt, keep) {
+        let (logits, tap_window) = match if self.proposer_enabled {
+            self.model_mut().prefill_taps_window_windowed(prompt, keep)
+        } else {
+            self.model_mut()
+                .prefill(prompt)
+                .map(|logits| (logits, TapWindow::Ready(Vec::new())))
+        } {
             Ok(value) => value,
             Err(error) => {
                 eprintln!("prefill prefix failed: {error}");
@@ -1484,12 +1538,22 @@ impl SlotEngine {
         let t1 = Instant::now();
         // Feed the draft context now; the checkpoint and draft snapshot wait until
         // the first token has been delivered so TTFT stays prefill-bound.
-        let tap_rows = prefix_taps.len();
+        let mut tap_rows = 0usize;
         if let Some(proposer) = self.proposer.as_mut() {
             proposer.reset();
-            if !prefix_taps.is_empty() {
-                self.deferred_prefix_taps = Some((prompt.len(), prefix_taps));
-                prefix_fed = true;
+            match tap_window {
+                TapWindow::Ready(prefix_taps) => {
+                    tap_rows = prefix_taps.len();
+                    if !prefix_taps.is_empty() {
+                        self.deferred_prefix_taps = Some((prompt.len(), prefix_taps));
+                        prefix_fed = true;
+                    }
+                }
+                TapWindow::Deferred { rows, start } => {
+                    tap_rows = rows - start;
+                    self.deferred_prefix_window = Some((prompt.len(), rows, start));
+                    prefix_fed = true;
+                }
             }
         }
         let t2 = Instant::now();
@@ -1667,6 +1731,12 @@ impl SlotEngine {
             return;
         };
         let mut prefix_fed = self.deferred_prefix_fed;
+        if let Some((prompt_len, rows, start)) = self.deferred_prefix_window.take() {
+            match self.model_mut().read_prefill_taps_window(rows, start) {
+                Ok(taps) => self.deferred_prefix_taps = Some((prompt_len, taps)),
+                Err(_) => prefix_fed = false,
+            }
+        }
         if let Some((prompt_len, taps)) = self.deferred_prefix_taps.take() {
             let observed = prefix_fed
                 && self
@@ -2157,6 +2227,7 @@ fn admit(
         deferred_prompt_logits: None,
         deferred_prefix_fed: false,
         deferred_prefix_taps: None,
+        deferred_prefix_window: None,
         rollings: Vec::new(),
         prefix_page_min: config.prefix_checkpoint_min_tokens,
         prefix_page_spacing: config.prefix_checkpoint_spacing,

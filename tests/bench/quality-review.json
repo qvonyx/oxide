@@ -29,9 +29,9 @@
       "name": "oxide-8192",
       "engine": "oxide",
       "response_file": "tests/bench/quality/oxide-8192.json",
-      "response_sha256": "6fa91beb498f951e1e4234b73aff4ee765141dc0627ffe93e34e3de3d709e182",
+      "response_sha256": "975355e103824754e18e320952b56918e2389f0be64542d2b098a2585f907e86",
       "finish_reason": "stop",
-      "completion_tokens": 5622,
+      "completion_tokens": 5035,
       "prompt_tokens": 525,
       "valid_findings": [
         "shared-stats-race",
@@ -43,10 +43,8 @@
         "normalize-error-ignored",
         "trim-cutset-incomplete"
       ],
-      "false_positives": [
-        "wordstats-mutable-map"
-      ],
-      "notes": "Reviewed complete stop response after dense QSA short-tree remap fix. Covers all eight rubric findings; exported mutable map field is the only false-positive claim."
+      "false_positives": [],
+      "notes": "Reviewed complete stop response with tree slope 0.64: covers all eight rubric findings with no false-positive claims."
     }
   ]
 }
