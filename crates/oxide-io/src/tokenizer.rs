@@ -146,6 +146,7 @@ pub struct Tokenizer {
     normalizer: Normalizer,
     byte_level: bool,
     decode_byte_level: bool,
+    decoded_bytes: std::sync::OnceLock<Vec<Option<Vec<u8>>>>,
 }
 
 impl Tokenizer {
@@ -189,6 +190,7 @@ impl Tokenizer {
             normalizer: Normalizer::Identity,
             byte_level: true,
             decode_byte_level: true,
+            decoded_bytes: std::sync::OnceLock::new(),
         };
         for (id, token) in tokens.iter().enumerate() {
             let Some(content) = token.as_str() else {
@@ -303,6 +305,7 @@ impl Tokenizer {
             normalizer,
             byte_level: false,
             decode_byte_level: false,
+            decoded_bytes: std::sync::OnceLock::new(),
         };
 
         for (token, id) in vocab {
@@ -605,14 +608,39 @@ impl Tokenizer {
         Ok(String::from_utf8(bytes)?)
     }
 
+    fn decoded_table(&self) -> &[Option<Vec<u8>>] {
+        self.decoded_bytes.get_or_init(|| {
+            (0..self.id_to_token.len())
+                .map(|id| {
+                    let token = self.id_to_token.get(id)?.as_deref()?;
+                    let id = id as u32;
+                    let mut bytes = Vec::with_capacity(token.len());
+                    if self.added_ids.contains(&id) {
+                        bytes.extend_from_slice(token.as_bytes());
+                    } else if self.decode_byte_level {
+                        for character in token.chars() {
+                            bytes.push(char_to_byte(character)?);
+                        }
+                    } else {
+                        bytes.extend_from_slice(token.as_bytes());
+                    }
+                    Some(bytes)
+                })
+                .collect()
+        })
+    }
+
     fn decode_bytes(&self, ids: &[u32], skip_special: bool) -> Result<Vec<u8>, TokenizerError> {
+        let table = self.decoded_table();
         let mut bytes = Vec::new();
         for &id in ids {
             if skip_special && self.special_ids.contains(&id) {
                 continue;
             }
             let token = self.id_to_token(id).ok_or(TokenizerError::UnknownId(id))?;
-            if self.added_ids.contains(&id) {
+            if let Some(cached) = table.get(id as usize).and_then(Option::as_ref) {
+                bytes.extend_from_slice(cached);
+            } else if self.added_ids.contains(&id) {
                 bytes.extend_from_slice(token.as_bytes());
             } else if self.decode_byte_level {
                 for character in token.chars() {

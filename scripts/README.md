@@ -2,20 +2,21 @@
 
 ## Purpose
 
-`scripts/` contains helper scripts for cross-implementation validation and benchmarking. `conformance-mlx.py` dumps reference logits from `mlx-lm` so Oxide conformance tools can compare logits against an independent implementation. `bench-compare.py` runs the cold and hot Oxide versus Splash benchmark and writes the report under `tests/bench/`. `profile-oxide.sh` captures prefill phase lines, `/status` counters and a `profile_steps` kernel breakdown into `tests/bench/profile-baseline.json`; `kernel-matrix.sh` runs the dense, MoE, GDN and tree profile examples into `tests/bench/kernel-matrix.json`.
+`scripts/` contains helper scripts for cross-implementation validation and benchmarking. `conformance-mlx.py` dumps reference logits from `mlx-lm` so Oxide conformance tools can compare logits against an independent implementation. `bench-compare.py` runs the cold and hot Oxide versus Splash benchmark and writes the report under `tests/bench/` or `target/bench-compare/`. `bench-scenarios.py` measures unique prompts and shared-prefix/different-suffix prompts across context lengths. `profile-oxide.sh` captures prefill phase lines, `/status` counters and a `profile_steps` kernel breakdown into `tests/bench/profile-baseline.json`; `kernel-matrix.sh` runs the dense, MoE, GDN and tree profile examples into `tests/bench/kernel-matrix.json`.
 
 ## Responsibilities
 
 - `conformance-mlx.py` loads a checkpoint through `mlx-lm`, runs each token-id prompt from a JSON file, and writes flattened float32 logits to a raw binary file.
 - Print the number of logit rows and vocabulary width so callers can verify dump dimensions.
 - Provide an external reference path for `oxide-cli model conform-check`.
-- `bench-compare.py` starts each engine with the same prompt, max tokens, reasoning effort and sampling, measures PP, TG and TTFT for cold and hot conditions, samples process-tree RSS and live Metal allocations, and writes JSON plus markdown reports.
+- `bench-compare.py` starts each engine with the same prompt, max tokens, reasoning effort and sampling, measures PP, TG and TTFT for cold and hot conditions, samples process-tree RSS, physical footprint and live Metal allocations, validates responses and writes JSON plus markdown reports.
+- `bench-scenarios.py` runs unique-prompt and shared-prefix/different-suffix requests on fresh servers for each target length and writes JSON plus markdown reports.
 
 ## Architecture
 
 `conformance-mlx.py` is a standalone Python script with no package structure. It expects an environment with `mlx-lm`, `mlx.core`, and NumPy available. It parses three positional arguments: checkpoint path, prompts JSON path, and output binary path. Prompts are a JSON array of token id arrays. For each prompt it runs the model on `mx.array([prompt])`, converts logits to float32, flattens them, and writes rows of width `vocab` using NumPy `tofile`. The resulting layout matches the conformance dump format consumed by `oxide-cli model conform-check`: row-major little-endian float32 with `vocab` values per row.
 
-`bench-compare.py` is a standalone Python script using only the standard library. It spawns release servers through shell commands with a `{port}` placeholder, waits for `/ready` or `/health`, sends non-streaming `/v1/chat/completions` requests, and reads Oxide's `oxide` timing object or Splash's `timings` object. Cold runs start a fresh server per measured request; hot runs keep one server, issue one unmeasured warmup request, then repeat the identical prompt. Both engines default to the same Qwen4 MLX checkpoint, DFlash2 draft, harness LoRA and 32K context; `--oxide-cmd`, `--splash-cmd`, `--engines` and run counts allow overrides. Every row records post-request and per-request peak memory. RSS is summed externally with `ps` over the launcher and all descendants; Metal bytes come from Oxide `/oxide/v1/usage` `memory.metal_bytes` and Splash `/status` `memory_actual.current_bytes`, sampled every 100 ms by default. `--gate` evaluates `tests/bench/floors.json` against the measured medians (10% Splash memory parity rules) and exits nonzero on failure or missing samples.
+`bench-compare.py` is a standalone Python script using only the standard library. It spawns release servers through shell commands with a `{port}` placeholder, waits for `/ready` or `/health`, sends non-streaming `/v1/chat/completions` requests, and reads Oxide's `oxide` timing object or Splash's `timings` object. Cold runs start a fresh server per measured request; hot runs keep one server, issue one unmeasured warmup request, then repeat the identical prompt. Both engines default to the same Qwen4 MLX checkpoint, DFlash2 draft, harness LoRA and 32K context; `--oxide-cmd`, `--splash-cmd`, `--engines` and run counts allow overrides. Every row records post-request and per-request peak memory, raw response files, finish reason, token counts, content and reasoning hashes. RSS is summed externally with `ps` over the launcher and all descendants; physical footprint is summed with `proc_pid_rusage`; Metal bytes come from Oxide `/oxide/v1/usage` `memory.metal_bytes` and Splash `/status` `memory_actual.current_bytes`, sampled every 100 ms by default. Metadata records binary versions, checkpoint/draft/LoRA revisions, hardware, OS, kernel digest, formats and flags. `--gate` evaluates `tests/bench/floors.json`, response validation and `--max-spread` against the measured runs and exits nonzero on failure or missing samples. `--require-stop` rejects truncated responses.
 
 ## Directory Structure
 
@@ -24,6 +25,7 @@ scripts/
   README.md
   conformance-mlx.py
   bench-compare.py
+  bench-scenarios.py
   profile-oxide.sh
   kernel-matrix.sh
 ```
@@ -31,7 +33,8 @@ scripts/
 ## Important Files
 
 - `conformance-mlx.py`: logs reference logits for conformance.
-- `bench-compare.py`: cold and hot engine comparison harness.
+- `bench-compare.py`: cold and hot engine comparison harness with validation, spread and physical-footprint gates.
+- `bench-scenarios.py`: unique-prompt and shared-prefix/different-suffix harness.
 - `profile-oxide.sh`: per-phase, status and kernel profile capture.
 - `kernel-matrix.sh`: dense, MoE, GDN and tree verification microbench matrix.
 
@@ -65,7 +68,8 @@ python scripts/conformance-mlx.py <checkpoint> tests/bench/conformance-prompts.j
 - Script arguments: `<checkpoint> <prompts.json> <out.bin>`.
 - Output file: raw flattened float32 logits, row-major, one row per prompt token.
 - Console output: row count and vocabulary width.
-- `bench-compare.py [--engines oxide,splash] [--cold-runs N] [--hot-runs N] [--memory-sample-ms 100] [--gate] [--out tests/bench/splash-parity]`: writes `<out>.json` and `<out>.md` and prints the markdown table with PP/TG/TTFT plus current and peak RSS/Metal GiB.
+- `bench-compare.py [--engines oxide,splash] [--cold-runs N] [--hot-runs N] [--memory-sample-ms 100] [--max-spread 0.05] [--require-stop] [--gate] [--out target/bench-compare/run]`: writes `<out>.json` and `<out>.md` and prints the markdown table with PP/TG/TTFT, RSS, physical footprint and Metal GiB.
+- `bench-scenarios.py [--engines oxide,splash] [--lengths 525,2048,30000] [--max-tokens 16] [--out target/bench-compare/scenarios]`: writes unique and shared-prefix scenario reports.
 
 ## Internal Dependencies
 
@@ -104,6 +108,8 @@ python scripts/conformance-mlx.py <checkpoint> tests/bench/conformance-prompts.j
 ## Known Gaps and Unresolved Areas
 
 - `tests/bench/conformance-prompts.json`, referenced in the script usage and README, is absent from this checkout.
+- Scenario runs need a quiet machine; long prompts can hit unrelated model context limits, which the report records as validation failures instead of hiding.
+- When the runtime directory is not writable, Splash can be run with a workspace-local `HOME` plus `--model-dir` and `--draft-model` pointing at the cached snapshot directories; pass that command with `--splash-cmd`.
 - No reference dump produced by this script is stored in the repository.
 - Exact `mlx-lm` version behavior is not pinned by source in this repository.
 

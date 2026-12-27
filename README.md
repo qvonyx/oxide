@@ -61,6 +61,9 @@ oxide model list --ram 32G
 oxide model pack /path/to/checkpoint --out /path/to/model.slab
 oxide model conform /path/to/checkpoint --prompts prompts.json --out logits.f32
 oxide model conform-check --candidate logits.f32 --reference golden.f32 --vocab 151936 --out report.json
+python3 scripts/bench-compare.py --cold-runs 3 --hot-runs 3 --gate --out target/bench-compare/final
+python3 scripts/bench-scenarios.py --lengths 525,2048,30000 --out target/bench-compare/scenarios
+python3 tests/bench/score-quality.py --gate
 oxide model generate --slab /path/to/model.slab --config /path/to/checkpoint "prompt"
 oxide logit info logits.f32
 oxide logit compare candidate.f32 --reference golden.f32
@@ -80,7 +83,7 @@ oxide run --reference-demo
 - [crates/oxide-engine/README.md](crates/oxide-engine/README.md): engine architecture and subsystem links.
 - [crates/oxide-serve/README.md](crates/oxide-serve/README.md), [crates/oxide-client/README.md](crates/oxide-client/README.md), [crates/oxide-ui/README.md](crates/oxide-ui/README.md), [crates/oxide-chats/README.md](crates/oxide-chats/README.md): serving and frontend crates.
 - [metal/README.md](metal/README.md): shader organization and kernel groups.
-- [tests/README.md](tests/README.md): fixtures and absent fixture gaps.
+- [tests/README.md](tests/README.md): fixtures, benchmark reports, quality rubric and absent fixture gaps.
 - [xtask/README.md](xtask/README.md): automation and CI commands.
 - [crates/oxide-engine/src/spec/README.md](crates/oxide-engine/src/spec/README.md), [crates/oxide-engine/src/qwen4_gpu/README.md](crates/oxide-engine/src/qwen4_gpu/README.md), [crates/oxide-engine/examples/README.md](crates/oxide-engine/examples/README.md): nested subsystem docs.
 

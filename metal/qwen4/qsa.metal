@@ -1319,9 +1319,17 @@ kernel void qsa_attn_merge_rows(device const float *gate_in [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tp < dim) {
         float total = 0.0f;
-        for (uint c = 0u; c < CHUNKS; ++c) {
-            const uint oat = ((c * rows + row) * heads + head) * dim + tp;
-            total = fma(weights[c], partial_out[oat], total);
+        if (CHUNKS == 16u) {
+            #pragma unroll
+            for (uint c = 0u; c < 16u; ++c) {
+                const uint oat = ((c * rows + row) * heads + head) * dim + tp;
+                total = fma(weights[c], partial_out[oat], total);
+            }
+        } else {
+            for (uint c = 0u; c < CHUNKS; ++c) {
+                const uint oat = ((c * rows + row) * heads + head) * dim + tp;
+                total = fma(weights[c], partial_out[oat], total);
+            }
         }
         const float gate = gate_in[row * gate_stride + head * dim * 2u + dim + tp];
         const float d = denom[0];

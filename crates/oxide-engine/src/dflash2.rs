@@ -664,6 +664,7 @@ struct Plan {
     gemm_q8_tiled: ComputePipeline,
     gemm_q8_fused: ComputePipeline,
     gemm_q8_group4: ComputePipeline,
+    gemm_q4_group4: ComputePipeline,
     gemm_q4_tiled: ComputePipeline,
     gemm_q4_x2: ComputePipeline,
     gemm_q4_fused: ComputePipeline,
@@ -702,6 +703,7 @@ impl Plan {
             gemm_q8_tiled: resolve("dense_gemm_r8_q8")?,
             gemm_q8_fused: resolve("dense_gemm_r8_q8_fused")?,
             gemm_q8_group4: resolve("dense_gemm_r8_q8_g4")?,
+            gemm_q4_group4: resolve("dense_gemm_r8_q4_g4")?,
             gemm_q4_tiled: resolve("dense_gemm_r8")?,
             gemm_q4_x2: resolve("dense_gemm_r8_x2")?,
             gemm_q4_fused: resolve("dense_gemm_r8_fused")?,
@@ -971,7 +973,6 @@ pub struct Dflash2Draft {
     target: Arc<Qwen4Weights>,
     plan: Plan,
     device: Arc<Device>,
-    queue: oxide_metal::CommandQueue,
     tree_children: usize,
     arena: Arena,
     keys: Vec<Buffer>,
@@ -1010,9 +1011,6 @@ impl Dflash2Draft {
             .map_err(|error| Qwen4Error::Config(format!("shader library: {error}")))?;
         let config = weights.config.clone();
         let plan = Plan::new(&device, &library)?;
-        let queue = device
-            .command_queue()
-            .map_err(|error| Qwen4Error::Config(format!("draft queue: {error}")))?;
         let arena = Arena::new(&device, &config, target.config.vocab)?;
         let kv = config.kv_heads * config.head_dim;
         let mut keys = Vec::with_capacity(config.layers);
@@ -1035,7 +1033,6 @@ impl Dflash2Draft {
             target,
             plan,
             device,
-            queue,
             arena,
             keys,
             values,
@@ -1081,7 +1078,8 @@ impl Dflash2Draft {
 
     /// Starts a command buffer on the device's queue.
     fn command(&self) -> Result<oxide_metal::CommandBuffer> {
-        self.queue
+        self.device
+            .cached_queue()?
             .command_buffer()
             .map_err(|error| Qwen4Error::Config(format!("command buffer: {error}")))
     }
@@ -1294,6 +1292,88 @@ impl Dflash2Draft {
     }
 
     /// Wide context projection, chunked into eight-row tiles for 4-bit weights.
+    /// Batched 4-bit GEMM over prepared tables, four eight-row groups per tile.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_q4_batch(
+        &self,
+        encoder: &ComputeEncoder<'_>,
+        weight: &GpuAffine,
+        x: &Buffer,
+        x_off: usize,
+        y: &Buffer,
+        y_off: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let (Some(plane), Some(meta)) = (&weight.tiled, &weight.tiled_meta) else {
+            return Err(Qwen4Error::Config(
+                "batched GEMM needs tiled weights".into(),
+            ));
+        };
+        if weight.bits != 4 || weight.cols % 256 != 0 {
+            return Err(Qwen4Error::Config(
+                "batched 4-bit GEMM needs wide tiled weights".into(),
+            ));
+        }
+        let groups = rows.div_ceil(8);
+        let row_blocks = groups.div_ceil(4);
+        let grid = weight.tiled_rows / 64;
+        let mut splits = 1usize;
+        loop {
+            if grid * row_blocks * splits >= 40 {
+                break;
+            }
+            let next = splits * 2;
+            if (weight.cols / 32) % (2 * next) != 0 || weight.cols / (2 * next) < 512 {
+                break;
+            }
+            if next * rows * weight.rows * 4 > (1 << 20) {
+                break;
+            }
+            splits = next;
+        }
+        let prep = [
+            weight.cols as u32,
+            weight.cols as u32,
+            x_off as u32,
+            rows as u32,
+        ];
+        let prep_bytes: Vec<u8> = prep.iter().flat_map(|v| v.to_le_bytes()).collect();
+        encoder.set_pipeline(&self.plan.prepare16_batch);
+        encoder
+            .set_buffer(x, 0, 0)
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_table, 0, 1))
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 2))
+            .map_err(|error| Qwen4Error::Config(format!("batch prep bind: {error}")))?;
+        encoder
+            .set_bytes(&prep_bytes, 3)
+            .map_err(|error| Qwen4Error::Config(format!("batch prep params: {error}")))?;
+        encoder.dispatch([weight.cols.div_ceil(32), groups, 1], [128, 1, 1]);
+        let params = [
+            weight.cols as u32,
+            rows as u32,
+            weight.rows as u32,
+            splits as u32,
+            grid as u32,
+            0u32,
+        ];
+        let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
+        encoder.set_pipeline(&self.plan.gemm_q4_group4);
+        encoder
+            .set_buffer(&self.arena.tiled_table, 0, 0)
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_sums, 0, 1))
+            .and_then(|()| encoder.set_buffer(plane, 0, 2))
+            .and_then(|()| encoder.set_buffer(meta, 0, 3))
+            .and_then(|()| encoder.set_buffer(y, y_off, 4))
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_partials, 0, 5))
+            .and_then(|()| encoder.set_buffer(&self.arena.tiled_counters, 0, 6))
+            .map_err(|error| Qwen4Error::Config(format!("batch gemm bind: {error}")))?;
+        encoder
+            .set_bytes(&bytes, 7)
+            .map_err(|error| Qwen4Error::Config(format!("batch gemm params: {error}")))?;
+        encoder.dispatch([grid, splits, row_blocks], [128, 1, 1]);
+        Ok(())
+    }
+
     fn gemm_wide(
         &self,
         encoder: &ComputeEncoder<'_>,
@@ -1306,6 +1386,9 @@ impl Dflash2Draft {
     ) -> Result<()> {
         if weight.bits == 8 {
             return self.gemm_q8_batch(encoder, weight, x, x_off, y, y_off, rows);
+        }
+        if weight.bits == 4 && weight.cols % 256 == 0 && weight.tiled.is_some() {
+            return self.gemm_q4_batch(encoder, weight, x, x_off, y, y_off, rows);
         }
         for start in (0..rows).step_by(8) {
             let take = (rows - start).min(8);
@@ -1812,6 +1895,30 @@ impl Dflash2Draft {
                     rows,
                 )?;
                 self.gemm_q8_batch(
+                    encoder,
+                    &layer.v,
+                    &self.arena.ctx_y[slot],
+                    0,
+                    &self.arena.ctx_v,
+                    0,
+                    rows,
+                )?;
+            } else if wide
+                && layer.k.cols % 256 == 0
+                && layer.v.cols % 256 == 0
+                && layer.k.tiled.is_some()
+                && layer.v.tiled.is_some()
+            {
+                self.gemm_q4_batch(
+                    encoder,
+                    &layer.k,
+                    &self.arena.ctx_y[slot],
+                    0,
+                    &self.arena.ctx_k,
+                    0,
+                    rows,
+                )?;
+                self.gemm_q4_batch(
                     encoder,
                     &layer.v,
                     &self.arena.ctx_y[slot],
@@ -2921,7 +3028,7 @@ impl Dflash2Draft {
             .pending_stage
             .take()
             .ok_or_else(|| Qwen4Error::Config("no pending draft stage".into()))?;
-        command.wait_until_completed();
+        command.wait_until_completed_spin();
         command.check()?;
         let mut ctx_gpu = 0.0f64;
         let mut ctx_n = 0usize;

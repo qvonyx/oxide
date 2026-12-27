@@ -177,14 +177,46 @@ impl LayerCache {
 /// in token-major order. `vocab` is recorded so a checkpoint from a different
 /// model can be rejected instead of silently misread. Draft rings and logits
 /// ride beside the layers so a restored prompt can skip its prefill entirely.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Checkpoint {
+#[derive(Debug)]
+struct CheckpointData {
     position: usize,
     vocab: usize,
     layers: Vec<(Vec<f32>, Vec<f32>)>,
     draft: Vec<u8>,
     draft_len: usize,
     logits: Vec<f32>,
+    draft_words: std::sync::OnceLock<Vec<f32>>,
+}
+
+impl Clone for CheckpointData {
+    fn clone(&self) -> Self {
+        Self {
+            position: self.position,
+            vocab: self.vocab,
+            layers: self.layers.clone(),
+            draft: self.draft.clone(),
+            draft_len: self.draft_len,
+            logits: self.logits.clone(),
+            draft_words: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl PartialEq for CheckpointData {
+    fn eq(&self, other: &Self) -> bool {
+        self.position == other.position
+            && self.vocab == other.vocab
+            && self.layers == other.layers
+            && self.draft == other.draft
+            && self.draft_len == other.draft_len
+            && self.logits == other.logits
+    }
+}
+
+/// A lightweight, cloneable state snapshot shared across prefix cache hits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checkpoint {
+    data: std::sync::Arc<CheckpointData>,
 }
 
 const DRAFT_BLOCK: usize = 32;
@@ -345,12 +377,15 @@ impl Checkpoint {
     #[must_use]
     pub fn empty(vocab: usize) -> Self {
         Self {
-            position: 0,
-            vocab,
-            layers: Vec::new(),
-            draft: Vec::new(),
-            draft_len: 0,
-            logits: Vec::new(),
+            data: std::sync::Arc::new(CheckpointData {
+                position: 0,
+                vocab,
+                layers: Vec::new(),
+                draft: Vec::new(),
+                draft_len: 0,
+                logits: Vec::new(),
+                draft_words: std::sync::OnceLock::new(),
+            }),
         }
     }
 
@@ -358,70 +393,101 @@ impl Checkpoint {
     #[must_use]
     pub fn from_layers(position: usize, vocab: usize, layers: Vec<(Vec<f32>, Vec<f32>)>) -> Self {
         Self {
-            position,
-            vocab,
-            layers,
-            draft: Vec::new(),
-            draft_len: 0,
-            logits: Vec::new(),
+            data: std::sync::Arc::new(CheckpointData {
+                position,
+                vocab,
+                layers,
+                draft: Vec::new(),
+                draft_len: 0,
+                logits: Vec::new(),
+                draft_words: std::sync::OnceLock::new(),
+            }),
         }
     }
 
     /// Per-layer `(keys, values)` state held by the checkpoint.
     #[must_use]
     pub fn layers(&self) -> &[(Vec<f32>, Vec<f32>)] {
-        &self.layers
+        &self.data.layers
     }
 
     /// Appends one extra layer payload without copying the existing state.
     #[must_use]
     pub fn with_layer(mut self, keys: Vec<f32>, values: Vec<f32>) -> Self {
-        self.layers.push((keys, values));
+        std::sync::Arc::make_mut(&mut self.data)
+            .layers
+            .push((keys, values));
         self
     }
 
     /// Draft rings pinned at the checkpoint boundary, empty when none exist.
     #[must_use]
     pub fn draft(&self) -> Vec<f32> {
-        decode_draft(&self.draft, self.draft_len)
+        self.draft_ref().to_vec()
+    }
+
+    /// Borrowed draft rings, decoded once and reused across prefix hits.
+    #[must_use]
+    pub fn draft_ref(&self) -> &[f32] {
+        self.data
+            .draft_words
+            .get_or_init(|| decode_draft(&self.data.draft, self.data.draft_len))
     }
 
     /// Logits saved at the checkpoint boundary, empty when none exist.
     #[must_use]
     pub fn logits(&self) -> &[f32] {
-        &self.logits
+        &self.data.logits
     }
 
     /// Attaches draft rings without touching the KV layers, int8 compressed.
     #[must_use]
     pub fn with_draft(mut self, draft: Vec<f32>) -> Self {
-        self.draft_len = draft.len();
-        self.draft = encode_draft(&draft);
+        let data = std::sync::Arc::make_mut(&mut self.data);
+        data.draft_len = draft.len();
+        data.draft = encode_draft(&draft);
+        data.draft_words = std::sync::OnceLock::new();
+        self
+    }
+
+    /// Attaches already-decoded draft rings, keeping the raw words in the shared value.
+    #[must_use]
+    pub fn with_draft_cached(mut self, draft: Vec<f32>) -> Self {
+        let data = std::sync::Arc::make_mut(&mut self.data);
+        data.draft_len = draft.len();
+        data.draft = Vec::new();
+        data.draft_words = std::sync::OnceLock::from(draft);
         self
     }
 
     /// Attaches saved logits without touching the KV layers.
     #[must_use]
     pub fn with_logits(mut self, logits: Vec<f32>) -> Self {
-        self.logits = logits;
+        std::sync::Arc::make_mut(&mut self.data).logits = logits;
         self
     }
 
     /// Tokens held at the time of the copy.
     #[must_use]
     pub fn position(&self) -> usize {
-        self.position
+        self.data.position
     }
 
     /// Bytes the checkpoint occupies.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.layers
+        self.data
+            .layers
             .iter()
             .map(|(k, v)| (k.len() + v.len()) * size_of::<f32>())
             .sum::<usize>()
-            + self.draft.len()
-            + self.logits.len() * size_of::<f32>()
+            + self.data.draft.len()
+            + self.data.logits.len() * size_of::<f32>()
+            + self
+                .data
+                .draft_words
+                .get()
+                .map_or(0, |words| words.len() * size_of::<f32>())
     }
 }
 
@@ -715,18 +781,12 @@ impl ReferenceModel {
     /// `/v1/draft` prefill-ahead both need exactly this.
     #[must_use]
     pub fn checkpoint(&self) -> Checkpoint {
-        Checkpoint {
-            position: self.position(),
-            vocab: self.config.vocab,
-            layers: self
-                .cache
-                .iter()
-                .map(|layer| (layer.k.clone(), layer.v.clone()))
-                .collect(),
-            draft: Vec::new(),
-            draft_len: 0,
-            logits: Vec::new(),
-        }
+        let layers = self
+            .cache
+            .iter()
+            .map(|layer| (layer.k.clone(), layer.v.clone()))
+            .collect();
+        Checkpoint::from_layers(self.position(), self.config.vocab, layers)
     }
 
     /// Restores a checkpoint taken from a model of the same geometry.
@@ -736,25 +796,25 @@ impl ReferenceModel {
     /// model with a different layer count or KV width.
     pub fn restore(&mut self, checkpoint: &Checkpoint) -> Result<()> {
         let width = self.config.kv_width();
-        if checkpoint.layers.len() != self.cache.len()
+        if checkpoint.layers().len() != self.cache.len()
             || checkpoint
-                .layers
+                .layers()
                 .iter()
-                .any(|(k, v)| k.len() != checkpoint.position * width || v.len() != k.len())
+                .any(|(k, v)| k.len() != checkpoint.position() * width || v.len() != k.len())
         {
             return Err(ReferenceError::Config(format!(
                 "checkpoint of {} layers at {} does not fit {} layers of width {width}",
-                checkpoint.layers.len(),
-                checkpoint.position,
+                checkpoint.layers().len(),
+                checkpoint.position(),
                 self.cache.len()
             )));
         }
-        for (layer, (k, v)) in self.cache.iter_mut().zip(&checkpoint.layers) {
+        for (layer, (k, v)) in self.cache.iter_mut().zip(checkpoint.layers()) {
             layer.k.clear();
             layer.k.extend_from_slice(k);
             layer.v.clear();
             layer.v.extend_from_slice(v);
-            layer.len = checkpoint.position;
+            layer.len = checkpoint.position();
         }
         Ok(())
     }

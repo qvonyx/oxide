@@ -40,7 +40,7 @@ metal/
 - `qwen4/qwen4.metal`: decode-side elementwise, routing, recurrence, and hyper-connection kernels; projections reuse GEMV kernels.
 - `qwen4/qwen4_batch.metal`: shared batch, prefill, and verification kernels with BF16 source scale widening where needed.
 - `qwen4/qsa.metal`: pooled indexer block keys, query normalization and partial RoPE, block selection, and selected-KV flash attention.
-- `qwen4/tree.metal`: tree attention mask, QSA short-history score skip, and GDN tree-path verification helpers.
+- `qwen4/tree.metal`: tree attention mask, dense short-context QSA block-fill helper, depth-indexed sparse remap, and GDN tree-path verification helpers.
 - `qwen4/argmax.metal`: split argmax reduction.
 - `qwen4/lora*.metal`: LoRA adapter and fast/reduce/up paths.
 - `rng/splitmix.metal`: SplitMix64 derivation matching the host `Rng64`.

@@ -8,6 +8,9 @@
 		},
 		{
 			"path": "../../.codex"
+		},
+		{
+			"path": "../../.dsh"
 		}
 	],
 	"settings": {}

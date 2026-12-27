@@ -3654,9 +3654,105 @@ __attribute__((noinline)) void moe_tiled_down_run(device const uint4 *plane, dev
 // Column tile for short expert tiles: each lane holds one output column over
 // the full input, for the tile's live rows.
 template <uint R>
+inline void moe_tiled_column_sums_f(device const uint4 *plane, device const uint *meta,
+                                    device const float *x, uint input_cols,
+                                    uint tile, uint row_in, uint start,
+                                    thread float (&sums)[R]) {
+    const uint steps = input_cols >> 5u;
+    const uint units = input_cols >> 6u;
+    const ulong wbase = ulong(tile) * steps * 64ul + row_in;
+    const ulong mbase = ulong(tile) * units * 64ul + row_in;
+    #pragma unroll
+    for (uint r = 0u; r < R; ++r) sums[r] = 0.0f;
+    device const float4 *xrow[R];
+    #pragma unroll
+    for (uint r = 0u; r < R; ++r)
+        xrow[r] = reinterpret_cast<device const float4 *>(x + ulong(start + r) * input_cols);
+    uint4 wv = plane[wbase];
+    uint mt = meta[mbase];
+    for (uint g = 0u; g < steps; ++g) {
+        uint4 nextw = wv;
+        uint nextm = mt;
+        if (g + 1u < steps) {
+            nextw = plane[wbase + ulong(g + 1u) * 64ul];
+            if (((g + 1u) & 1u) == 0u) nextm = meta[mbase + ulong((g + 1u) >> 1u) * 64ul];
+        }
+        const float sc = bf16_value(ushort(mt & 0xFFFFu));
+        const float bi = bf16_value(ushort(mt >> 16u));
+        const float2 sc2 = float2(sc);
+        const float2 adj2 = float2(bi - 1024.0f * sc);
+        const uint ws[4] = {wv.x, wv.y, wv.z, wv.w};
+        #pragma unroll
+        for (uint wi = 0u; wi < 4u; ++wi) {
+            const uint word = ws[wi];
+            const float2 c0 = float2(as_type<half2>((word & 0x000F000Fu) | 0x64006400u));
+            const float2 c1 = float2(as_type<half2>(((word >> 4u) & 0x000F000Fu) | 0x64006400u));
+            const float2 c2 = float2(as_type<half2>(((word >> 8u) & 0x000F000Fu) | 0x64006400u));
+            const float2 c3 = float2(as_type<half2>(((word >> 12u) & 0x000F000Fu) | 0x64006400u));
+            const float2 f0 = fma(c0, sc2, adj2);
+            const float2 f1 = fma(c1, sc2, adj2);
+            const float2 f2 = fma(c2, sc2, adj2);
+            const float2 f3 = fma(c3, sc2, adj2);
+            #pragma unroll
+            for (uint r = 0u; r < R; ++r) {
+                const float4 xa = xrow[r][g * 8u + wi * 2u];
+                const float4 xb = xrow[r][g * 8u + wi * 2u + 1u];
+                sums[r] += f0.x * xa.x + f0.y * xa.y + f1.x * xa.z + f1.y * xa.w
+                         + f2.x * xb.x + f2.y * xb.y + f3.x * xb.z + f3.y * xb.w;
+            }
+        }
+        wv = nextw;
+        mt = nextm;
+    }
+}
+
+template <uint R>
+inline void moe_tiled_gate_up_col_f(device const uint4 *gate_plane, device const uint *gate_meta,
+                                    device const uint4 *up_plane, device const uint *up_meta,
+                                    device const float *x, device const float *pw, device float *act,
+                                    uint input_cols, uint outcols, uint expert, uint live,
+                                    uint start, uint n0, uint sg, uint lane,
+                                    threadgroup float *gate_sh, bool use_pw) {
+    const uint row = expert * outcols + n0 + lane;
+    device const uint4 *plane = sg ? up_plane : gate_plane;
+    device const uint *meta = sg ? up_meta : gate_meta;
+    float sums[R];
+    moe_tiled_column_sums_f<R>(plane, meta, x, input_cols, row >> 6u, row & 63u, start, sums);
+    if (!sg) {
+        #pragma unroll
+        for (uint r = 0u; r < R; ++r) gate_sh[r * 32u + lane] = sums[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg) {
+        #pragma unroll
+        for (uint r = 0u; r < R; ++r) {
+            const float gv = gate_sh[r * 32u + lane];
+            const float val = (gv / (1.0f + exp(-gv))) * sums[r];
+            const uint prow = start + r;
+            act[ulong(prow) * outcols + n0 + lane] = use_pw ? val * pw[prow] : val;
+        }
+    }
+}
+
+template <uint R>
+inline void moe_tiled_down_col_f(device const uint4 *plane, device const uint *meta,
+                                 device const float *x, device float *out, uint input_cols,
+                                 uint outcols, uint expert, uint live, uint start,
+                                 uint n0, uint lane) {
+    const uint col = n0 + lane;
+    const uint row = expert * outcols + col;
+    float sums[R];
+    moe_tiled_column_sums_f<R>(plane, meta, x, input_cols, row >> 6u, row & 63u, start, sums);
+    #pragma unroll
+    for (uint r = 0u; r < R; ++r)
+        out[ulong(start + r) * outcols + col] = sums[r];
+}
+
+template <uint R, bool MAPPED = false>
 inline void moe_tiled_column_sums(device const uint4 *plane, device const uint *meta,
                                   device const half *x, uint input_cols,
                                   uint tile, uint row_in, uint start,
+                                  device const uint *row_map,
                                   thread float (&sums)[R]) {
     const uint steps = input_cols >> 5u;
     const uint units = input_cols >> 6u;
@@ -3666,8 +3762,10 @@ inline void moe_tiled_column_sums(device const uint4 *plane, device const uint *
     for (uint r = 0u; r < R; ++r) sums[r] = 0.0f;
     device const uint4 *xrow[R];
     #pragma unroll
-    for (uint r = 0u; r < R; ++r)
-        xrow[r] = reinterpret_cast<device const uint4 *>(x + ulong(start + r) * input_cols);
+    for (uint r = 0u; r < R; ++r) {
+        const uint xr = MAPPED ? row_map[start + r] : start + r;
+        xrow[r] = reinterpret_cast<device const uint4 *>(x + ulong(xr) * input_cols);
+    }
     uint4 wv = plane[wbase];
     uint mt = meta[mbase];
     for (uint g = 0u; g < steps; ++g) {
@@ -3720,7 +3818,7 @@ inline void moe_tiled_gate_up_col(device const uint4 *gate_plane, device const u
     device const uint4 *plane = sg ? up_plane : gate_plane;
     device const uint *meta = sg ? up_meta : gate_meta;
     float sums[R];
-    moe_tiled_column_sums<R>(plane, meta, x, input_cols, row >> 6u, row & 63u, start, sums);
+    moe_tiled_column_sums<R, false>(plane, meta, x, input_cols, row >> 6u, row & 63u, start, nullptr, sums);
     if (!sg) {
         #pragma unroll
         for (uint r = 0u; r < R; ++r) gate_sh[r * 32u + lane] = sums[r];
@@ -3737,18 +3835,33 @@ inline void moe_tiled_gate_up_col(device const uint4 *gate_plane, device const u
     }
 }
 
-template <uint R>
-inline void moe_tiled_down_col(device const uint4 *plane, device const uint *meta,
-                               device half *x, device float *out, uint input_cols,
-                               uint outcols, uint expert, uint live, uint start,
-                               uint n0, uint lane) {
-    const uint col = n0 + lane;
-    const uint row = expert * outcols + col;
+template <uint R, bool MAPPED = false>
+inline void moe_tiled_gate_up_col_fh(device const uint4 *gate_plane, device const uint *gate_meta,
+                                     device const uint4 *up_plane, device const uint *up_meta,
+                                     device const half *x, device const float *pw, device float *act,
+                                     uint input_cols, uint outcols, uint expert, uint live,
+                                     uint start, uint n0, uint sg, uint lane,
+                                     threadgroup float *gate_sh, bool use_pw,
+                                     device const uint *row_map) {
+    const uint row = expert * outcols + n0 + lane;
+    device const uint4 *plane = sg ? up_plane : gate_plane;
+    device const uint *meta = sg ? up_meta : gate_meta;
     float sums[R];
-    moe_tiled_column_sums<R>(plane, meta, x, input_cols, row >> 6u, row & 63u, start, sums);
-    #pragma unroll
-    for (uint r = 0u; r < R; ++r)
-        out[ulong(start + r) * outcols + col] = sums[r];
+    moe_tiled_column_sums<R, MAPPED>(plane, meta, x, input_cols, row >> 6u, row & 63u, start, row_map, sums);
+    if (!sg) {
+        #pragma unroll
+        for (uint r = 0u; r < R; ++r) gate_sh[r * 32u + lane] = sums[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg) {
+        #pragma unroll
+        for (uint r = 0u; r < R; ++r) {
+            const float gv = gate_sh[r * 32u + lane];
+            const float val = (gv / (1.0f + exp(-gv))) * sums[r];
+            const uint prow = start + r;
+            act[ulong(prow) * outcols + n0 + lane] = use_pw ? val * pw[prow] : val;
+        }
+    }
 }
 
 template <uint R>
@@ -4090,16 +4203,17 @@ kernel void moe_q4_gate_up_mp_tiled_tree(device const uint4 *gate_plane [[buffer
                                          device const uint *sg_meta [[buffer(5)]],
                                          device const uint4 *su_plane [[buffer(6)]],
                                          device const uint *su_meta [[buffer(7)]],
-                                         device half *x [[buffer(8)]],
+                                         device const half *x [[buffer(8)]],
                                          device const uint *padded [[buffer(9)]],
                                          device const uint *tiles [[buffer(10)]],
                                          device const float *pw [[buffer(11)]],
-                                         device half *act [[buffer(12)]],
+                                         device float *act [[buffer(12)]],
                                          device const uint *counts [[buffer(13)]],
-                                         device half *shared_x [[buffer(14)]],
-                                         device half *shared_act [[buffer(15)]],
+                                         device const half *shared_x [[buffer(14)]],
+                                         device float *shared_act [[buffer(15)]],
                                          device const uint *args [[buffer(16)]],
                                          constant uint *p [[buffer(17)]],
+                                         device const uint *token [[buffer(18)]],
                                          threadgroup half *stage [[threadgroup(0)]],
                                          uint flat [[threadgroup_position_in_grid]],
                                          uint tid [[thread_index_in_threadgroup]]) {
@@ -4122,29 +4236,17 @@ kernel void moe_q4_gate_up_mp_tiled_tree(device const uint4 *gate_plane [[buffer
         if (r0 >= rows) return;
         const uint slive = min(chunk, rows - r0);
         if (slive == 1u) {
-            moe_tiled_gate_up_col<1>(sg_plane, sg_meta, su_plane, su_meta,
-                shared_x, pw, shared_act, input_cols, outcols, 0u, 1u, r0, n0, sg, lane, gate_sh, false);
+            moe_tiled_gate_up_col_fh<1>(sg_plane, sg_meta, su_plane, su_meta,
+                shared_x, pw, shared_act, input_cols, outcols, 0u, 1u, r0, n0, sg, lane, gate_sh, false, nullptr);
         } else if (slive == 2u) {
-            moe_tiled_gate_up_col<2>(sg_plane, sg_meta, su_plane, su_meta,
-                shared_x, pw, shared_act, input_cols, outcols, 0u, 2u, r0, n0, sg, lane, gate_sh, false);
+            moe_tiled_gate_up_col_fh<2>(sg_plane, sg_meta, su_plane, su_meta,
+                shared_x, pw, shared_act, input_cols, outcols, 0u, 2u, r0, n0, sg, lane, gate_sh, false, nullptr);
         } else if (slive == 3u) {
-            moe_tiled_gate_up_col<3>(sg_plane, sg_meta, su_plane, su_meta,
-                shared_x, pw, shared_act, input_cols, outcols, 0u, 3u, r0, n0, sg, lane, gate_sh, false);
-        } else if (slive == 4u) {
-            moe_tiled_gate_up_col<4>(sg_plane, sg_meta, su_plane, su_meta,
-                shared_x, pw, shared_act, input_cols, outcols, 0u, 4u, r0, n0, sg, lane, gate_sh, false);
-        } else if (slive == 5u) {
-            moe_tiled_gate_up_col<5>(sg_plane, sg_meta, su_plane, su_meta,
-                shared_x, pw, shared_act, input_cols, outcols, 0u, 5u, r0, n0, sg, lane, gate_sh, false);
-        } else if (slive == 6u) {
-            moe_tiled_gate_up_col<6>(sg_plane, sg_meta, su_plane, su_meta,
-                shared_x, pw, shared_act, input_cols, outcols, 0u, 6u, r0, n0, sg, lane, gate_sh, false);
-        } else if (slive == 7u) {
-            moe_tiled_gate_up_col<7>(sg_plane, sg_meta, su_plane, su_meta,
-                shared_x, pw, shared_act, input_cols, outcols, 0u, 7u, r0, n0, sg, lane, gate_sh, false);
+            moe_tiled_gate_up_col_fh<3>(sg_plane, sg_meta, su_plane, su_meta,
+                shared_x, pw, shared_act, input_cols, outcols, 0u, 3u, r0, n0, sg, lane, gate_sh, false, nullptr);
         } else {
-            moe_tiled_gate_up_col<8>(sg_plane, sg_meta, su_plane, su_meta,
-                shared_x, pw, shared_act, input_cols, outcols, 0u, 8u, r0, n0, sg, lane, gate_sh, false);
+            moe_tiled_gate_up_col_fh<4>(sg_plane, sg_meta, su_plane, su_meta,
+                shared_x, pw, shared_act, input_cols, outcols, 0u, 4u, r0, n0, sg, lane, gate_sh, false, nullptr);
         }
         return;
     }
@@ -4156,29 +4258,17 @@ kernel void moe_q4_gate_up_mp_tiled_tree(device const uint4 *gate_plane [[buffer
     const uint live = min(pad, count - row0);
     const uint start = padded[expert] + row0;
     if (live == 1u) {
-        moe_tiled_gate_up_col<1>(gate_plane, gate_meta, up_plane, up_meta,
-            x, pw, act, input_cols, outcols, expert, 1u, start, n0, sg, lane, gate_sh, true);
+        moe_tiled_gate_up_col_fh<1, true>(gate_plane, gate_meta, up_plane, up_meta,
+            x, pw, act, input_cols, outcols, expert, 1u, start, n0, sg, lane, gate_sh, true, token);
     } else if (live == 2u) {
-        moe_tiled_gate_up_col<2>(gate_plane, gate_meta, up_plane, up_meta,
-            x, pw, act, input_cols, outcols, expert, 2u, start, n0, sg, lane, gate_sh, true);
+        moe_tiled_gate_up_col_fh<2, true>(gate_plane, gate_meta, up_plane, up_meta,
+            x, pw, act, input_cols, outcols, expert, 2u, start, n0, sg, lane, gate_sh, true, token);
     } else if (live == 3u) {
-        moe_tiled_gate_up_col<3>(gate_plane, gate_meta, up_plane, up_meta,
-            x, pw, act, input_cols, outcols, expert, 3u, start, n0, sg, lane, gate_sh, true);
-    } else if (live == 4u) {
-        moe_tiled_gate_up_col<4>(gate_plane, gate_meta, up_plane, up_meta,
-            x, pw, act, input_cols, outcols, expert, 4u, start, n0, sg, lane, gate_sh, true);
-    } else if (live == 5u) {
-        moe_tiled_gate_up_col<5>(gate_plane, gate_meta, up_plane, up_meta,
-            x, pw, act, input_cols, outcols, expert, 5u, start, n0, sg, lane, gate_sh, true);
-    } else if (live == 6u) {
-        moe_tiled_gate_up_col<6>(gate_plane, gate_meta, up_plane, up_meta,
-            x, pw, act, input_cols, outcols, expert, 6u, start, n0, sg, lane, gate_sh, true);
-    } else if (live == 7u) {
-        moe_tiled_gate_up_col<7>(gate_plane, gate_meta, up_plane, up_meta,
-            x, pw, act, input_cols, outcols, expert, 7u, start, n0, sg, lane, gate_sh, true);
+        moe_tiled_gate_up_col_fh<3, true>(gate_plane, gate_meta, up_plane, up_meta,
+            x, pw, act, input_cols, outcols, expert, 3u, start, n0, sg, lane, gate_sh, true, token);
     } else {
-        moe_tiled_gate_up_col<8>(gate_plane, gate_meta, up_plane, up_meta,
-            x, pw, act, input_cols, outcols, expert, 8u, start, n0, sg, lane, gate_sh, true);
+        moe_tiled_gate_up_col_fh<4, true>(gate_plane, gate_meta, up_plane, up_meta,
+            x, pw, act, input_cols, outcols, expert, 4u, start, n0, sg, lane, gate_sh, true, token);
     }
 }
 
@@ -4186,12 +4276,12 @@ kernel void moe_q4_down_mp_tiled_tree(device const uint4 *plane [[buffer(0)]],
                                       device const uint *meta [[buffer(1)]],
                                       device const uint4 *sd_plane [[buffer(2)]],
                                       device const uint *sd_meta [[buffer(3)]],
-                                      device half *x [[buffer(4)]],
+                                      device const float *x [[buffer(4)]],
                                       device const uint *padded [[buffer(5)]],
                                       device const uint *tiles [[buffer(6)]],
                                       device const uint *counts [[buffer(7)]],
                                       device float *out [[buffer(8)]],
-                                      device half *shared_x [[buffer(9)]],
+                                      device const float *shared_x [[buffer(9)]],
                                       device float *shared_out [[buffer(10)]],
                                       device const uint *args [[buffer(11)]],
                                       constant uint *p [[buffer(12)]],
@@ -4216,29 +4306,17 @@ kernel void moe_q4_down_mp_tiled_tree(device const uint4 *plane [[buffer(0)]],
         if (r0 >= rows) return;
         const uint slive = min(chunk, rows - r0);
         if (slive == 1u) {
-            moe_tiled_down_col<1>(sd_plane, sd_meta, shared_x, shared_out, input_cols, outcols,
+            moe_tiled_down_col_f<1>(sd_plane, sd_meta, shared_x, shared_out, input_cols, outcols,
                 0u, 1u, r0, n0, lane);
         } else if (slive == 2u) {
-            moe_tiled_down_col<2>(sd_plane, sd_meta, shared_x, shared_out, input_cols, outcols,
+            moe_tiled_down_col_f<2>(sd_plane, sd_meta, shared_x, shared_out, input_cols, outcols,
                 0u, 2u, r0, n0, lane);
         } else if (slive == 3u) {
-            moe_tiled_down_col<3>(sd_plane, sd_meta, shared_x, shared_out, input_cols, outcols,
+            moe_tiled_down_col_f<3>(sd_plane, sd_meta, shared_x, shared_out, input_cols, outcols,
                 0u, 3u, r0, n0, lane);
-        } else if (slive == 4u) {
-            moe_tiled_down_col<4>(sd_plane, sd_meta, shared_x, shared_out, input_cols, outcols,
-                0u, 4u, r0, n0, lane);
-        } else if (slive == 5u) {
-            moe_tiled_down_col<5>(sd_plane, sd_meta, shared_x, shared_out, input_cols, outcols,
-                0u, 5u, r0, n0, lane);
-        } else if (slive == 6u) {
-            moe_tiled_down_col<6>(sd_plane, sd_meta, shared_x, shared_out, input_cols, outcols,
-                0u, 6u, r0, n0, lane);
-        } else if (slive == 7u) {
-            moe_tiled_down_col<7>(sd_plane, sd_meta, shared_x, shared_out, input_cols, outcols,
-                0u, 7u, r0, n0, lane);
         } else {
-            moe_tiled_down_col<8>(sd_plane, sd_meta, shared_x, shared_out, input_cols, outcols,
-                0u, 8u, r0, n0, lane);
+            moe_tiled_down_col_f<4>(sd_plane, sd_meta, shared_x, shared_out, input_cols, outcols,
+                0u, 4u, r0, n0, lane);
         }
         return;
     }
@@ -4250,30 +4328,37 @@ kernel void moe_q4_down_mp_tiled_tree(device const uint4 *plane [[buffer(0)]],
     const uint live = min(pad, count - row0);
     const uint start = padded[expert] + row0;
     if (live == 1u) {
-        moe_tiled_down_col<1>(plane, meta, x, out, input_cols, outcols,
+        moe_tiled_down_col_f<1>(plane, meta, x, out, input_cols, outcols,
             expert, 1u, start, n0, lane);
     } else if (live == 2u) {
-        moe_tiled_down_col<2>(plane, meta, x, out, input_cols, outcols,
+        moe_tiled_down_col_f<2>(plane, meta, x, out, input_cols, outcols,
             expert, 2u, start, n0, lane);
     } else if (live == 3u) {
-        moe_tiled_down_col<3>(plane, meta, x, out, input_cols, outcols,
+        moe_tiled_down_col_f<3>(plane, meta, x, out, input_cols, outcols,
             expert, 3u, start, n0, lane);
-    } else if (live == 4u) {
-        moe_tiled_down_col<4>(plane, meta, x, out, input_cols, outcols,
-            expert, 4u, start, n0, lane);
-    } else if (live == 5u) {
-        moe_tiled_down_col<5>(plane, meta, x, out, input_cols, outcols,
-            expert, 5u, start, n0, lane);
-    } else if (live == 6u) {
-        moe_tiled_down_col<6>(plane, meta, x, out, input_cols, outcols,
-            expert, 6u, start, n0, lane);
-    } else if (live == 7u) {
-        moe_tiled_down_col<7>(plane, meta, x, out, input_cols, outcols,
-            expert, 7u, start, n0, lane);
     } else {
-        moe_tiled_down_col<8>(plane, meta, x, out, input_cols, outcols,
-            expert, 8u, start, n0, lane);
+        moe_tiled_down_col_f<4>(plane, meta, x, out, input_cols, outcols,
+        expert, 4u, start, n0, lane);
     }
+}
+
+// Host-reference GEMV over a slice of a natural tiled 4-bit plane.
+kernel void tiled4_gemv_rows(device const uint4 *plane [[buffer(0)]],
+                             device const uint *meta [[buffer(1)]],
+                             device const float *x [[buffer(2)]],
+                             device float *out [[buffer(3)]],
+                             constant uint *p [[buffer(4)]],
+                             uint tgid [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_threadgroup]]) {
+    const uint first = p[0];
+    const uint count = p[1];
+    const uint input_cols = p[2];
+    const uint local = tgid * 32u + lane;
+    if (local >= count) return;
+    const uint row = first + local;
+    float sums[1];
+    moe_tiled_column_sums_f<1>(plane, meta, x, input_cols, row >> 6u, row & 63u, 0u, sums);
+    out[local] = sums[0];
 }
 
 // Decodes one pair-word word's first or last four codes as f32 values.

@@ -70,6 +70,7 @@ impl Buffer {
         self.as_mut_slice().fill(value);
     }
 
+
     /// Address of the first byte, for kernels and checks.
     #[must_use]
     pub fn as_ptr(&self) -> *const u8 {

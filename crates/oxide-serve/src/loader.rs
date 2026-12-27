@@ -3,6 +3,36 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Bounds repeated prompt tokenization while keeping the encoder deterministic.
+fn cached_encoder(encode: Encoder) -> Encoder {
+    let cache = Arc::new(std::sync::Mutex::new(
+        std::collections::VecDeque::<(String, Vec<u32>)>::new(),
+    ));
+    Arc::new(move |text: &str| {
+        if let Ok(mut entries) = cache.lock() {
+            if let Some(pos) = entries.iter().position(|(key, _)| key == text) {
+                if let Some((_, tokens)) = entries.remove(pos) {
+                    let out = tokens.clone();
+                    entries.push_back((text.to_string(), tokens));
+                    return out;
+                }
+            }
+        }
+        let tokens = encode(text);
+        if text.len() <= 16_384 && tokens.len() <= 4096 {
+            if let Ok(mut entries) = cache.lock() {
+                if entries.len() >= 8 {
+                    entries.pop_front();
+                }
+                entries.push_back((text.to_string(), tokens.clone()));
+            }
+        }
+        tokens
+    })
+}
+
+
+
 use oxide_engine::qwen4::Qwen4Weights;
 use oxide_engine::stats::RunLog;
 use oxide_engine::{EngineError, Registry, RegistryKey};
@@ -161,15 +191,18 @@ fn load_gguf_model(request: &LoadRequest) -> Result<LoadedModel, LoadError> {
     } else {
         oxide_io::Tokenizer::from_dir(&model_dir(path)).ok()
     };
+    if let Some(tokenizer) = tokenizer.as_ref() {
+        let _ = tokenizer.decode_skip_special(&[]);
+    }
     let (reasoning_open_token, reasoning_close_token) =
         tokenizer.as_ref().map_or((None, None), reasoning_markers);
-    let encode: Encoder = match &tokenizer {
+    let encode: Encoder = cached_encoder(match &tokenizer {
         Some(tokenizer) => {
             let tokenizer = tokenizer.clone();
             Arc::new(move |text: &str| tokenizer.encode(text).unwrap_or_default())
         }
         None => Arc::new(|text: &str| text.bytes().map(u32::from).collect()),
-    };
+    });
     let decode: Decoder = match tokenizer {
         Some(tokenizer) => Arc::new(move |ids: &[u32]| {
             tokenizer
@@ -276,6 +309,9 @@ pub fn load_model(request: &LoadRequest) -> Result<LoadedModel, LoadError> {
         .as_ref()
         .is_some_and(|model| model.model_type.contains("qwen4"));
     let tokenizer = Tokenizer::from_dir(&dir).ok();
+    if let Some(tokenizer) = tokenizer.as_ref() {
+        let _ = tokenizer.decode_skip_special(&[]);
+    }
     let (reasoning_open_token, reasoning_close_token) =
         tokenizer.as_ref().map_or((None, None), reasoning_markers);
     let real = model_config
@@ -344,13 +380,16 @@ pub fn load_model(request: &LoadRequest) -> Result<LoadedModel, LoadError> {
                 .unwrap_or("model"),
             fingerprint.arch
         );
-        let encode: Encoder = match &tokenizer {
+        let encode: Encoder = cached_encoder(match &tokenizer {
             Some(tokenizer) => {
                 let tokenizer = tokenizer.clone();
                 Arc::new(move |text: &str| tokenizer.encode(text).unwrap_or_default())
             }
             None => Arc::new(|text: &str| text.bytes().map(u32::from).collect()),
-        };
+        });
+        if let Some(tokenizer) = tokenizer.as_ref() {
+            let _ = tokenizer.decode_skip_special(&[]);
+        }
         let decode: Decoder = match tokenizer {
             Some(tokenizer) => Arc::new(move |ids: &[u32]| {
                 tokenizer

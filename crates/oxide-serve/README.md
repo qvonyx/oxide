@@ -108,3 +108,5 @@ Requests may select reasoning through `reasoning_effort`, `reasoning.effort`, or
 
 - The Qwen4 fixture used by one template test is absent from this checkout.
 - Real-checkpoint speculative and LoRA serving tests require local models and compatible Apple Silicon hardware.
+
+Prefix-cache checkpoints are lightweight shared values; decoded draft rings are cached once when a checkpoint is parked, restore-path logging is gated behind timing flags, and repeated prompt tokenization uses a bounded encoder cache.

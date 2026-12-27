@@ -593,6 +593,55 @@ pub fn gemv_repeat(
     Ok((read_f32(&y, tensor.rows), seconds))
 }
 
+/// GEMV over a slice of a natural tiled 4-bit plane and metadata buffer.
+///
+/// The tiled copy holds the whole matrix; `row_offset` selects the output rows
+/// for one expert while `x` is shared across them. Used by the host reference
+/// MoE path after the packed expert sources are released.
+///
+/// # Errors
+/// Returns an error when the geometry is empty, `x` has the wrong length or a
+/// dispatch fails.
+pub fn gemv_tiled4_rows(
+    device: &Device,
+    plane: &Buffer,
+    meta: &Buffer,
+    row_offset: usize,
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+) -> Result<Vec<f32>> {
+    if rows == 0 || cols == 0 || x.len() != cols {
+        return Err(refused("tiled GEMV shape mismatch"));
+    }
+    let library = library(device)?;
+    let pipeline = pipeline(device, &library, "tiled4_gemv_rows")?;
+    let x_buffer = upload_f32(device, x)?;
+    let y = device.allocate(rows * 4)?;
+    let params = [
+        u32::try_from(row_offset).map_err(|_| refused("row offset exceeds u32"))?,
+        u32::try_from(rows).map_err(|_| refused("rows exceed u32"))?,
+        u32::try_from(cols).map_err(|_| refused("cols exceed u32"))?,
+    ];
+    let bytes: Vec<u8> = params.iter().flat_map(|value| value.to_le_bytes()).collect();
+    let queue = device.cached_queue()?;
+    let command = queue.command_buffer()?;
+    {
+        let encoder = command.compute()?;
+        encoder.set_pipeline(&pipeline);
+        encoder.set_buffer(plane, 0, 0)?;
+        encoder.set_buffer(meta, 0, 1)?;
+        encoder.set_buffer(&x_buffer, 0, 2)?;
+        encoder.set_buffer(&y, 0, 3)?;
+        encoder.set_bytes(&bytes, 4)?;
+        encoder.dispatch([rows.div_ceil(32), 1, 1], [32, 1, 1]);
+    }
+    command.commit();
+    command.wait_until_completed();
+    command.check()?;
+    Ok(read_f32(&y, rows))
+}
+
 /// One independent matrix-vector product in a [`gemv_batch`] call.
 pub struct GemvJob<'a> {
     /// Weight matrix.

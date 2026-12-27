@@ -123,6 +123,16 @@ impl CommandBuffer {
         self.raw.waitUntilCompleted();
     }
 
+    /// Waits by polling status so wakeup stays in the submitting thread's own time slice.
+    pub fn wait_until_completed_spin(&self) {
+        while !matches!(
+            self.status(),
+            CommandStatus::Completed | CommandStatus::Error
+        ) {
+            std::hint::spin_loop();
+        }
+    }
+
     /// Current lifecycle state.
     #[must_use]
     pub fn status(&self) -> CommandStatus {

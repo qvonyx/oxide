@@ -867,7 +867,7 @@ kernel void qsa_tree_remap(device uint *bitmap [[buffer(0)]],
     if (tid == 0u) {
         for (uint j = 0u; j < rows; ++j) {
             if ((chosen & (1u << j)) != 0u) {
-                const uint block = (base + j) / ratio;
+                const uint block = (base + depths[j]) / ratio;
                 bits[block >> 5u] |= 1u << (block & 31u);
             }
         }
@@ -973,7 +973,7 @@ kernel void qsa_tree_remap_compact(device uint *bitmap [[buffer(0)]],
     if (tid == 0u) {
         for (uint j = 0u; j < rows; ++j) {
             if ((chosen & (1u << j)) != 0u) {
-                const uint block = (base + j) / ratio;
+                const uint block = (base + depths[j]) / ratio;
                 bits[block >> 5u] |= 1u << (block & 31u);
             }
         }
@@ -1283,6 +1283,33 @@ kernel void q4_attn_commit_tree(device half *keys [[buffer(0)]],
                 qsa_open[(pos % ratio) * dim + channel] = qk[row * qk_width + k_offset + channel];
             }
         }
+    }
+}
+
+// Fills dense short-context block lists for tree rows without QSA score selection.
+// p = [rows, ratio]
+kernel void qsa_tree_short_blocks(device const uint *positions [[buffer(0)]],
+                                  device const uint *depths [[buffer(1)]],
+                                  device const uint *ancestors [[buffer(2)]],
+                                  device uint *blocks [[buffer(3)]],
+                                  device uint *counts [[buffer(4)]],
+                                  device uint *attended [[buffer(5)]],
+                                  constant uint *p [[buffer(6)]],
+                                  uint row [[threadgroup_position_in_grid]],
+                                  uint tid [[thread_index_in_threadgroup]]) {
+    const uint rows = p[0];
+    const uint ratio = p[1];
+    if (row >= rows) {
+        return;
+    }
+    const uint base = positions[0];
+    const uint count = min(1024u, (base + depths[row]) / ratio + 1u);
+    for (uint i = tid; i < count; i += 256u) {
+        blocks[row * 1024u + i] = i;
+    }
+    if (tid == 0u) {
+        counts[row] = count;
+        attended[row] = ancestors[row];
     }
 }
 

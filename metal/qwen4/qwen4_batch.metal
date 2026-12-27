@@ -2896,49 +2896,54 @@ kernel void router_tree_fused(device const float *logits [[buffer(0)]],
             const uint at = lane + i * 32u;
             mine[i] = at < experts ? src[at] : -1e30f;
         }
-        uint picked[8];
+        uint my_picked = 0u;
         for (uint k = 0u; k < top_k; ++k) {
             float best = -1e30f;
             uint best_at = 0xFFFFFFFFu;
             #pragma unroll
             for (uint i = 0u; i < 8u; ++i) {
                 const uint at = lane + i * 32u;
-                if (at >= experts) break;
-                const float value = mine[i];
-                if (value > best || (value == best && at < best_at)) {
-                    best = value;
-                    best_at = at;
+                if (at < experts) {
+                    const float value = mine[i];
+                    if (value > best || (value == best && at < best_at)) {
+                        best = value;
+                        best_at = at;
+                    }
                 }
             }
-            for (uint step = 16u; step >= 1u; step >>= 1u) {
+            #pragma unroll
+            for (uint stage = 0u; stage < 5u; ++stage) {
+                const uint step = 16u >> stage;
                 const float other = simd_shuffle_xor(best, step);
                 const uint other_at = simd_shuffle_xor(best_at, step);
                 if (other > best || (other == best && other_at < best_at)) {
                     best = other;
                     best_at = other_at;
                 }
-                if (step == 1u) break;
             }
             const uint winner = simd_shuffle(best_at, 0u);
-            if ((winner & 31u) == lane) {
-                mine[winner >> 5] = -1e30f;
+            #pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                if (lane + i * 32u == winner) {
+                    mine[i] = -1e30f;
+                }
             }
-            picked[k] = winner;
+            if (k == lane) {
+                my_picked = winner;
+            }
         }
-        float picked_value = lane < top_k ? src[picked[lane]] : -1e30f;
+        float picked_value = lane < top_k ? src[my_picked] : -1e30f;
         float maximum = picked_value;
-        #pragma unroll
-        for (uint off = 4u; off >= 1u; off >>= 1u) {
-            maximum = max(maximum, simd_shuffle_xor(maximum, off));
-            if (off == 1u) break;
-        }
+        maximum = max(maximum, simd_shuffle_xor(maximum, 4u));
+        maximum = max(maximum, simd_shuffle_xor(maximum, 2u));
+        maximum = max(maximum, simd_shuffle_xor(maximum, 1u));
         const float picked_exp = lane < top_k ? exp(picked_value - maximum) : 0.0f;
         float total = 0.0f;
         for (uint k = 0u; k < top_k; ++k) {
             total += simd_shuffle(picked_exp, ushort(k));
         }
         if (lane < top_k) {
-            const uint id = picked[lane];
+            const uint id = my_picked;
             const float value = picked_exp / total;
             chosen[row * top_k + lane] = id;
             choice_sh[row * top_k + lane] = id;
@@ -3179,12 +3184,40 @@ kernel void moe_reduce(device const float *partial [[buffer(0)]],
         const uint index = quad * 4u;
         float4 acc = float4(0.0f);
         // Fixed slot order keeps the sum deterministic regardless of the sort.
-        for (uint j = 0u; j < top_k; ++j) {
-            const uint base = slot[row * top_k + j] * hidden_width + index;
-            acc.x += partial[base];
-            acc.y += partial[base + 1u];
-            acc.z += partial[base + 2u];
-            acc.w += partial[base + 3u];
+        if (top_k == 8u) {
+            const device uint *slots = slot + row * 8u;
+            const uint s0 = slots[0];
+            const uint s1 = slots[1];
+            const uint s2 = slots[2];
+            const uint s3 = slots[3];
+            const uint s4 = slots[4];
+            const uint s5 = slots[5];
+            const uint s6 = slots[6];
+            const uint s7 = slots[7];
+            const device float *p0 = partial + s0 * hidden_width + index;
+            const device float *p1 = partial + s1 * hidden_width + index;
+            const device float *p2 = partial + s2 * hidden_width + index;
+            const device float *p3 = partial + s3 * hidden_width + index;
+            const device float *p4 = partial + s4 * hidden_width + index;
+            const device float *p5 = partial + s5 * hidden_width + index;
+            const device float *p6 = partial + s6 * hidden_width + index;
+            const device float *p7 = partial + s7 * hidden_width + index;
+            acc += *reinterpret_cast<device const float4 *>(p0);
+            acc += *reinterpret_cast<device const float4 *>(p1);
+            acc += *reinterpret_cast<device const float4 *>(p2);
+            acc += *reinterpret_cast<device const float4 *>(p3);
+            acc += *reinterpret_cast<device const float4 *>(p4);
+            acc += *reinterpret_cast<device const float4 *>(p5);
+            acc += *reinterpret_cast<device const float4 *>(p6);
+            acc += *reinterpret_cast<device const float4 *>(p7);
+        } else {
+            for (uint j = 0u; j < top_k; ++j) {
+                const uint base = slot[row * top_k + j] * hidden_width + index;
+                acc.x += partial[base];
+                acc.y += partial[base + 1u];
+                acc.z += partial[base + 2u];
+                acc.w += partial[base + 3u];
+            }
         }
         const float scale = shared_scale[row];
         const uint local = row * hidden_width + index;

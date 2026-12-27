@@ -8,6 +8,7 @@ Oxide surpass Splash: higher prefill/PP tok/s, higher decode/TG tok/s, lower tim
 ## Constraints
 - Rust (and needed dependencies) and project-owened Metal
 - during development and testing max context allowed is 512k (on this machine)
+- NEVER run `git commit`, `git add` or `git push`
 
 ## Documentation
 - start with [README.md](README.md) then read the nearest README.md to the code

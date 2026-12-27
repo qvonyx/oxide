@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "prompt_file": "prompts/review-find-issues-go.md",
+  "prompt_sha256": "c7e8a897f6c6263e535c7e7f80c6a93c57e7f8a5c80695ba593dd480e9c4365c",
+  "review_target": {
+    "max_tokens": 8192,
+    "reasoning_effort": "xhigh",
+    "temperature": 0.0,
+    "require_finish_reason": "stop"
+  },
+  "valid_findings": [
+    {
+      "id": "shared-stats-race",
+      "severity": "critical",
+      "summary": "AnalyzeChunks mutates CountsByWord and TotalWords concurrently without synchronization.",
+      "keywords": [
+        ["data race", "concurrent map", "concurrent writes", "race detector"],
+        ["countsbyword", "shared map", "shared state", "map and int", "stats map"]
+      ]
+    },
+    {
+      "id": "waitgroup-add-in-goroutine",
+      "severity": "critical",
+      "summary": "wg.Add(1) runs inside the worker goroutine, so Wait can return early.",
+      "keywords": [
+        ["wg.add(1)", "wg.add"],
+        ["goroutine"],
+        ["wait"]
+      ]
+    },
+    {
+      "id": "dedupe-buffer-alias",
+      "severity": "critical",
+      "summary": "DedupeChunks appends the reused buf slice header, so returned slices alias one backing array and get overwritten.",
+      "keywords": [
+        ["dedupechunks", "append(result", "result = append"],
+        ["reused buf", "reused buffer", "shared backing", "same backing", "last chunk", "alias"]
+      ]
+    },
+    {
+      "id": "unbounded-goroutines",
+      "severity": "high",
+      "summary": "AnalyzeChunks spawns one goroutine per chunk with no worker bound.",
+      "keywords": [
+        ["unbounded", "one goroutine per chunk", "goroutine per chunk", "without limit", "no backpressure", "worker pool", "semaphore", "fan-out"]
+      ]
+    },
+    {
+      "id": "short-word-filter",
+      "severity": "medium",
+      "summary": "tokenize drops words with len(clean) <= 2, and TotalWords only counts the filtered words.",
+      "keywords": [
+        ["len(clean) > 2", "len(clean)", "len > 2", "length <= 2", "two-character", "short words", "words with len"],
+        ["drop", "exclud", "filter", "undercount", "misnomer", "not the total"]
+      ]
+    },
+    {
+      "id": "byte-length-unicode",
+      "severity": "medium",
+      "summary": "len(clean) counts bytes rather than runes, so short ASCII words and multi-byte words are filtered inconsistently.",
+      "keywords": [
+        ["counts bytes", "counts **bytes**", "byte-length", "byte length", "bytes, not", "non-ascii", "multibyte", "multi-byte"],
+        ["rune", "utf8", "utf-8", "character", "non-ascii"]
+      ]
+    },
+    {
+      "id": "normalize-error-ignored",
+      "severity": "low",
+      "summary": "tokenize discards normalize's error return, leaving a dead error contract.",
+      "keywords": [
+        ["normalize"],
+        ["error"],
+        ["ignored", "discarded", "dead"]
+      ]
+    },
+    {
+      "id": "trim-cutset-incomplete",
+      "severity": "low",
+      "summary": "strings.Trim only removes a fixed ASCII punctuation cutset, so other surrounding punctuation stays in keys.",
+      "keywords": [
+        ["strings.trim", "strings.trim(", "cutset"],
+        ["punct", "incomplete", "doesn't handle", "does not handle", "unicode", "other"]
+      ]
+    }
+  ],
+  "false_positive_claims": [
+    {
+      "id": "caller-input-alias",
+      "summary": "Current DedupeChunks copies into buf, so returned slices do not alias the caller's raw input; that only happens in a speculative rewrite."
+    },
+    {
+      "id": "wordstats-mutable-map",
+      "summary": "Exported map field is an API/style preference, not a production correctness bug under the prompt rules."
+    },
+    {
+      "id": "dedupe-string-key-allocation",
+      "summary": "Allocating string keys is a minor performance/style observation, not a correctness bug under the prompt rules."
+    },
+    {
+      "id": "empty-chunks-not-bug",
+      "summary": "Returning an empty result for empty chunks is valid behavior; models that call it a bug are adding a false positive."
+    }
+  ],
+  "gate": {
+    "min_valid_findings_vs_splash": 0,
+    "max_false_positive_regression": 0,
+    "require_finish_reason": "stop"
+  }
+}

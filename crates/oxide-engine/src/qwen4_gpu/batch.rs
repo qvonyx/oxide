@@ -9,7 +9,6 @@ use oxide_ops::quant_kernels::GpuAffine;
 use super::{Builder, LayerBuf};
 use crate::qwen4::{AttnLora, HyperWeights, Qwen4Config, Qwen4Weights, Result};
 
-const HALF_HYPER_DOWN: bool = true;
 const HALF_GDN: bool = true;
 const HALF_GDN_AB: bool = true;
 const HALF_GDN_OUT: bool = true;
@@ -725,24 +724,11 @@ fn tiled_splits(grid: usize, cols: usize) -> usize {
 
 const TILED_VERIFY: bool = true;
 
-fn pref_weights_fp32() -> bool {
-    std::env::var_os("OXIDE_PREFILL_FP32_WEIGHTS").is_some()
-        || std::env::var_os("OXIDE_PREFILL_FP32_ALL").is_some()
-}
+fn pref_weights_fp32() -> bool { false }
 
-fn pref_inputs_fp32() -> bool {
-    std::env::var_os("OXIDE_PREFILL_FP32_INPUTS").is_some()
-        || std::env::var_os("OXIDE_PREFILL_FP32_ALL").is_some()
-}
+fn pref_inputs_fp32() -> bool { false }
 
-fn pref_hyper_fp32() -> bool {
-    std::env::var_os("OXIDE_PREFILL_FP32_HYPER").is_some()
-        || std::env::var_os("OXIDE_PREFILL_FP32_ALL").is_some()
-}
-
-fn wide_half_norm_allowed() -> bool {
-    !pref_hyper_fp32() && !pref_inputs_fp32()
-}
+fn wide_half_norm_allowed() -> bool { true }
 
 /// Tiled 4-bit register GEMM over eight rows.
 #[allow(clippy::too_many_arguments)]
@@ -770,11 +756,7 @@ fn gemm_tiled_r8(
     let meta_buf = builder.weight(meta);
     if batch > 8 {
         let splits = tiled_splits(tiles64, tensor.cols);
-        let threshold: usize = std::env::var("OXIDE_R16_BOTH")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(512);
-        let split_kernel = tiles64 < threshold;
+        let split_kernel = tiles64 < 512;
         builder.emit(
             if split_kernel {
                 "dense_gemm_r16"
@@ -807,16 +789,13 @@ fn gemm_tiled_r8(
         return Ok(());
     }
     let grid = tiles64.div_ceil(2);
-    let mut splits = tiled_splits(grid, tensor.cols);
+    let splits = tiled_splits(grid, tensor.cols);
     let plane = builder.weight(plane0);
     let meta = builder.weight(meta);
     let small_n = tiles64 <= 8 && tensor.cols >= 2048;
-    if (small_n || std::env::var_os("OXIDE_DENSE_N8").is_some()) && tensor.rows <= 100_000 {
+    if small_n && tensor.rows <= 100_000 {
         let grid8 = tiles64 * 2;
-        let splits8 = std::env::var("OXIDE_DENSE_SPLITS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or_else(|| tiled_splits(grid8, tensor.cols))
+        let splits8 = tiled_splits(grid8, tensor.cols)
             .clamp(1, (tensor.cols / 256).max(1).min(64));
         builder.emit(
             "dense_gemm_r8_n8",
@@ -844,11 +823,6 @@ fn gemm_tiled_r8(
         )?;
         let _ = x;
         return Ok(());
-    }
-    if let Some(cap) = std::env::var("OXIDE_SMALL_SPLITS").ok().and_then(|v| v.parse::<usize>().ok()) {
-        if tensor.rows <= 512 {
-            splits = splits.min(cap.max(1));
-        }
     }
     if tiles64 >= 2 && grid * splits >= 64 && tensor.rows > 100_000 {
         builder.emit(
@@ -878,12 +852,7 @@ fn gemm_tiled_r8(
         )?;
     } else {
         let old_grid = tiles64;
-        let mut old_splits = tiled_splits(old_grid, tensor.cols);
-        if let Some(cap) = std::env::var("OXIDE_SMALL_SPLITS").ok().and_then(|v| v.parse::<usize>().ok()) {
-            if tensor.rows <= 512 {
-                old_splits = old_splits.min(cap.max(1));
-            }
-        }
+        let old_splits = tiled_splits(old_grid, tensor.cols);
         builder.emit(
             "dense_gemm_r8",
             Some(7),
@@ -1019,36 +988,6 @@ fn gemm_tiled_fused(
 }
 
 // Half-weight tile: direct device-half weights from the repacked dense copy.
-#[allow(clippy::too_many_arguments)]
-fn gemm_half(
-    builder: &mut Builder<'_>,
-    tensor: &GpuAffine,
-    half: &oxide_metal::Buffer,
-    x: usize,
-    x_off: usize,
-    x_ld: usize,
-    y: usize,
-    ld: usize,
-    batch: usize,
-) -> Result<()> {
-    gemm_half_sliced(
-        builder,
-        tensor,
-        half,
-        x,
-        x_off,
-        x_ld,
-        y,
-        batch,
-        ld,
-        batch,
-        1,
-        0,
-        batch.div_ceil(128) * 128,
-        false,
-        false,
-    )
-}
 
 /// Half-weight tile over `slices` K spans, summed in fixed slice order.
 #[allow(clippy::too_many_arguments)]
@@ -1278,30 +1217,6 @@ fn gemm_m64(
     Ok(())
 }
 
-/// Gathers routed assignment rows into the padded half layout and writes group sums.
-fn moe_gather_half_sums(
-    builder: &mut Builder<'_>,
-    tiles: &BatchTiles,
-    src: usize,
-    cols: usize,
-    rows: usize,
-    top_k: usize,
-) -> Result<()> {
-    builder.emit(
-        "moe_gather_half_sums",
-        Some(4),
-        &[cols as u32, top_k as u32, rows as u32],
-        vec![
-            (src, 0, 0),
-            (tiles.slot, 1, 0),
-            (tiles.moe_x_h, 2, 0),
-            (tiles.moe_x_sums, 3, 0),
-        ],
-        [(rows * top_k).div_ceil(8), 1, 1],
-        [256, 1, 1],
-        false,
-    )
-}
 
 /// Sums 32-value blocks of routed rows into their padded slot rows.
 fn moe_slot_sums_f(
@@ -1381,10 +1296,7 @@ fn moe_q4_gate_up(
     rows: usize,
     experts: usize,
 ) -> Result<()> {
-    let tiled_tree = tiles.tree
-        && rows <= 8
-        && std::env::var_os("OXIDE_MOE_TC_TREE").is_some();
-    if !(tiles.tree && rows <= 8) || tiled_tree {
+    if !(tiles.tree && rows <= 8) {
     if let (Some(gt), Some(ut)) = (gate_tiled, up_tiled) {
         let gp = builder.weight(&gt.plane);
         let gm = builder.weight(&gt.meta);
@@ -1407,7 +1319,7 @@ fn moe_q4_gate_up(
                 hidden as u32,
                 inter as u32,
                 experts as u32,
-                if tiled_tree { moe_tree_pad(rows) as u32 } else { moe_pad(rows) as u32 },
+                moe_pad(rows) as u32,
                 inter.div_ceil(32) as u32,
                 if fused_shared { rows as u32 } else { 0u32 },
             ],
@@ -1474,7 +1386,7 @@ fn moe_q4_gate_up(
         [64, 1, 1],
         false,
     )?;
-    builder.tgmem(1024);
+    builder.tgmem(512);
     builder.indirect(tiles.moe_args, 0);
     Ok(())
 }
@@ -1539,11 +1451,8 @@ fn moe_q4_down(
     let ds = builder.weight(&down.scales);
     let db = builder.weight(&down.biases);
     let col2 = rows <= 8 && inter == 512 && hidden == 2048;
-    let nosmem = std::env::var_os("OXIDE_MOE_NOSMEM").is_some();
     builder.emit(
-        if col2 && nosmem {
-            "moe_q4_down_col4"
-        } else if col2 {
+        if col2 {
             "moe_q4_down_col4_smem"
         } else {
             "moe_q4_down"
@@ -1571,79 +1480,11 @@ fn moe_q4_down(
         [if col2 { 256 } else { 64 }, 1, 1],
         false,
     )?;
-    if !(col2 && nosmem) {
-        builder.tgmem(8192);
-    }
+    builder.tgmem(8192);
     builder.indirect(tiles.moe_args, 16);
     Ok(())
 }
 
-/// Chained gate/up plus down MoE over the grouped expert tiles.
-#[allow(clippy::too_many_arguments)]
-fn moe_q4_chain(
-    builder: &mut Builder<'_>,
-    gate: &GpuAffine,
-    up: &GpuAffine,
-    down: &GpuAffine,
-    tiles: &BatchTiles,
-    hidden: usize,
-    inter: usize,
-    rows: usize,
-    experts: usize,
-) -> Result<()> {
-    let gp = builder.weight(&gate.packed);
-    let gs = builder.weight(&gate.scales);
-    let gb = builder.weight(&gate.biases);
-    let ucomp = builder.weight(&up.packed);
-    let uscale = builder.weight(&up.scales);
-    let ubias = builder.weight(&up.biases);
-    let dp = builder.weight(&down.packed);
-    let ds = builder.weight(&down.scales);
-    let db = builder.weight(&down.biases);
-    builder.emit(
-        "moe_q4_chain",
-        Some(17),
-        &[
-            hidden as u32,
-            inter as u32,
-            experts as u32,
-            if rows > 8 && rows <= 16 {
-                8
-            } else {
-                moe_pad(rows)
-            } as u32,
-            inter.div_ceil(32) as u32,
-            hidden.div_ceil(64) as u32,
-            u32::from(rows <= 16),
-        ],
-        vec![
-            (gp, 0, gate.packed_offset),
-            (gs, 1, gate.scales_offset),
-            (gb, 2, gate.biases_offset),
-            (ucomp, 3, up.packed_offset),
-            (uscale, 4, up.scales_offset),
-            (ubias, 5, up.biases_offset),
-            (dp, 6, down.packed_offset),
-            (ds, 7, down.scales_offset),
-            (db, 8, down.biases_offset),
-            (tiles.moe_x_h, 9, 0),
-            (tiles.padded, 10, 0),
-            (tiles.moe_tiles, 11, 0),
-            (tiles.pw, 12, 0),
-            (tiles.act_h, 13, 0),
-            (tiles.counts, 14, 0),
-            (tiles.partial, 15, 0),
-            (tiles.moe_chain, 16, 0),
-            (tiles.moe_args, 18, 0),
-        ],
-        [1, 1, 1],
-        [64, 1, 1],
-        false,
-    )?;
-    builder.tgmem(8192);
-    builder.indirect(tiles.moe_args, 32);
-    Ok(())
-}
 
 /// Warp-per-column gate/up prefill for short tree blocks with float activations.
 #[allow(clippy::too_many_arguments)]
@@ -1761,9 +1602,8 @@ fn moe_q4_gate_up_col(
     let ucomp = builder.weight(&up.packed);
     let uscale = builder.weight(&up.scales);
     let ubias = builder.weight(&up.biases);
-    let nosmem = std::env::var_os("OXIDE_MOE_NOSMEM").is_some();
     builder.emit(
-        if nosmem { "moe_q4_gate_up_col" } else { "moe_q4_gate_up_col_smem" },
+        "moe_q4_gate_up_col_smem",
         Some(12),
         &[
             hidden as u32,
@@ -1790,9 +1630,7 @@ fn moe_q4_gate_up_col(
         [256, 1, 1],
         false,
     )?;
-    if !nosmem {
-        builder.tgmem(16384);
-    }
+    builder.tgmem(16384);
     builder.indirect(tiles.moe_args, 0);
     Ok(())
 }
@@ -1824,23 +1662,15 @@ fn moe_q4_gate_up_col_tree(
     let sus = builder.weight(&shared_up.scales);
     let sub = builder.weight(&shared_up.biases);
     let pad = moe_tree_pad(rows);
-    let colnew = moe_tree_col_new(tiles.tree, rows);
-    let old_tree = std::env::var_os("OXIDE_OLD_TREE").is_some() || std::env::var_os("OXIDE_OLD_PAD").is_some();
     builder.emit(
-        if colnew {
-            "moe_q4_gate_up_col_tree_col"
-        } else if tiles.tree && rows <= 8 && !old_tree {
-            "moe_q4_gate_up_col_smem_tree4"
-        } else {
-            "moe_q4_gate_up_col_smem_tree"
-        },
+        "moe_q4_gate_up_col_smem_tree4",
         Some(12),
         &[
             hidden as u32,
             inter as u32,
             experts as u32,
             pad as u32,
-            if colnew { inter.div_ceil(32) } else { inter.div_ceil(8) } as u32,
+            inter.div_ceil(8) as u32,
             rows as u32,
         ],
         vec![
@@ -1867,12 +1697,10 @@ fn moe_q4_gate_up_col_tree(
             (tiles.moe_args, 21, 0),
         ],
         [1, 1, 1],
-        if colnew { [64, 1, 1] } else { [256, 1, 1] },
+        [256, 1, 1],
         false,
     )?;
-    if !colnew {
-        builder.tgmem(if old_tree { 16384 } else { pad * 2048 });
-    }
+    builder.tgmem(pad * 2048);
     builder.indirect(tiles.moe_args, 0);
     Ok(())
 }
@@ -1896,16 +1724,8 @@ fn moe_q4_down_col_tree(
     let sds = builder.weight(&shared_down.scales);
     let sdb = builder.weight(&shared_down.biases);
     let pad = moe_tree_pad(rows);
-    let colnew = moe_tree_col_new(tiles.tree, rows);
-    let old_tree = std::env::var_os("OXIDE_OLD_TREE").is_some() || std::env::var_os("OXIDE_OLD_PAD").is_some();
     builder.emit(
-        if colnew {
-            "moe_q4_down_col4_tree_col"
-        } else if tiles.tree && rows <= 8 && !old_tree {
-            "moe_q4_down_col4_smem_tree4"
-        } else {
-            "moe_q4_down_col4_smem_tree"
-        },
+        "moe_q4_down_col4_smem_tree4",
         Some(8),
         &[
             inter as u32,
@@ -1932,12 +1752,10 @@ fn moe_q4_down_col_tree(
             (tiles.moe_args, 14, 0),
         ],
         [1, 1, 1],
-        if colnew { [64, 1, 1] } else { [256, 1, 1] },
+        [256, 1, 1],
         false,
     )?;
-    if !colnew {
-        builder.tgmem(if old_tree { 8192 } else { pad * 1024 });
-    }
+    builder.tgmem(pad * 1024);
     builder.indirect(tiles.moe_args, 16);
     Ok(())
 }
@@ -1965,42 +1783,45 @@ fn moe_q4_gate_up_mp_tiled_tree(
     let sup = builder.weight(&shared_up.plane);
     let sum = builder.weight(&shared_up.meta);
     let pad = moe_tree_pad(rows);
+    let values = [
+        hidden as u32,
+        inter as u32,
+        experts as u32,
+        pad as u32,
+        inter.div_ceil(32) as u32,
+        rows as u32,
+        moe_shared_extra(rows, true),
+    ];
+    let binds = vec![
+        (gp, 0, 0),
+        (gm, 1, 0),
+        (up_p, 2, 0),
+        (up_m, 3, 0),
+        (sgp, 4, 0),
+        (sgm, 5, 0),
+        (sup, 6, 0),
+        (sum, 7, 0),
+        (tiles.mixed_h, 8, 0),
+        (tiles.padded, 9, 0),
+        (tiles.moe_tiles, 10, 0),
+        (tiles.pw, 11, 0),
+        (tiles.act_f, 12, 0),
+        (tiles.counts, 13, 0),
+        (tiles.mixed_h, 14, 0),
+        (tiles.shared_act, 15, 0),
+        (tiles.moe_args, 16, 0),
+        (tiles.assign, 18, 0),
+    ];
     builder.emit(
         "moe_q4_gate_up_mp_tiled_tree",
         Some(17),
-        &[
-            hidden as u32,
-            inter as u32,
-            experts as u32,
-            pad as u32,
-            inter.div_ceil(32) as u32,
-            rows as u32,
-            moe_shared_extra(rows, true),
-        ],
-        vec![
-            (gp, 0, 0),
-            (gm, 1, 0),
-            (up_p, 2, 0),
-            (up_m, 3, 0),
-            (sgp, 4, 0),
-            (sgm, 5, 0),
-            (sup, 6, 0),
-            (sum, 7, 0),
-            (tiles.moe_x_h, 8, 0),
-            (tiles.padded, 9, 0),
-            (tiles.moe_tiles, 10, 0),
-            (tiles.pw, 11, 0),
-            (tiles.act_h, 12, 0),
-            (tiles.counts, 13, 0),
-            (tiles.mixed_h, 14, 0),
-            (tiles.shared_act_h, 15, 0),
-            (tiles.moe_args, 16, 0),
-        ],
+        &values,
+        binds.clone(),
         [1, 1, 1],
         [64, 1, 1],
         false,
     )?;
-    builder.tgmem(8192);
+    builder.tgmem(512);
     builder.indirect(tiles.moe_args, 0);
     Ok(())
 }
@@ -2022,37 +1843,39 @@ fn moe_q4_down_mp_tiled_tree(
     let sdp = builder.weight(&shared_down.plane);
     let sdm = builder.weight(&shared_down.meta);
     let pad = moe_tree_pad(rows);
+    let values = [
+        inter as u32,
+        hidden as u32,
+        experts as u32,
+        pad as u32,
+        hidden.div_ceil(64) as u32,
+        rows as u32,
+        moe_shared_extra(rows, true),
+    ];
+    let binds = vec![
+        (dp, 0, 0),
+        (dm, 1, 0),
+        (sdp, 2, 0),
+        (sdm, 3, 0),
+        (tiles.act_f, 4, 0),
+        (tiles.padded, 5, 0),
+        (tiles.moe_tiles, 6, 0),
+        (tiles.counts, 7, 0),
+        (tiles.partial, 8, 0),
+        (tiles.shared_act, 9, 0),
+        (tiles.shared_down, 10, 0),
+        (tiles.moe_args, 11, 0),
+    ];
     builder.emit(
         "moe_q4_down_mp_tiled_tree",
         Some(12),
-        &[
-            inter as u32,
-            hidden as u32,
-            experts as u32,
-            pad as u32,
-            hidden.div_ceil(64) as u32,
-            rows as u32,
-            moe_shared_extra(rows, true),
-        ],
-        vec![
-            (dp, 0, 0),
-            (dm, 1, 0),
-            (sdp, 2, 0),
-            (sdm, 3, 0),
-            (tiles.act_h, 4, 0),
-            (tiles.padded, 5, 0),
-            (tiles.moe_tiles, 6, 0),
-            (tiles.counts, 7, 0),
-            (tiles.partial, 8, 0),
-            (tiles.shared_act_h, 9, 0),
-            (tiles.shared_down, 10, 0),
-            (tiles.moe_args, 11, 0),
-        ],
+        &values,
+        binds.clone(),
         [1, 1, 1],
         [64, 1, 1],
         false,
     )?;
-    builder.tgmem(1024);
+    builder.tgmem(64);
     builder.indirect(tiles.moe_args, 16);
     Ok(())
 }
@@ -2143,117 +1966,8 @@ fn moe_q4_down_col_f(
     Ok(())
 }
 
-/// Warp-per-column down prefill for short blocks.
-#[allow(clippy::too_many_arguments)]
-fn moe_q4_down_col(
-    builder: &mut Builder<'_>,
-    down: &GpuAffine,
-    tiles: &BatchTiles,
-    inter: usize,
-    hidden: usize,
-    rows: usize,
-    experts: usize,
-) -> Result<()> {
-    let dp = builder.weight(&down.packed);
-    let ds = builder.weight(&down.scales);
-    let db = builder.weight(&down.biases);
-    builder.emit(
-        "moe_q4_down_col",
-        Some(8),
-        &[
-            inter as u32,
-            hidden as u32,
-            experts as u32,
-            moe_pad(rows) as u32,
-            hidden.div_ceil(8) as u32,
-        ],
-        vec![
-            (dp, 0, down.packed_offset),
-            (ds, 1, down.scales_offset),
-            (db, 2, down.biases_offset),
-            (tiles.act_h, 3, 0),
-            (tiles.padded, 4, 0),
-            (tiles.moe_tiles, 5, 0),
-            (tiles.counts, 6, 0),
-            (tiles.partial, 7, 0),
-        ],
-        [1, 1, 1],
-        [256, 1, 1],
-        false,
-    )?;
-    builder.indirect(tiles.moe_args, 16);
-    Ok(())
-}
 
-/// Writes the 64-group sums of half rows.
-fn half_rows_sums(
-    builder: &mut Builder<'_>,
-    x: usize,
-    sums: usize,
-    cols: usize,
-    rows: usize,
-) -> Result<()> {
-    builder.emit(
-        "half_rows_sums",
-        Some(2),
-        &[cols as u32, rows as u32],
-        vec![(x, 0, 0), (sums, 1, 0)],
-        [rows.div_ceil(8), 1, 1],
-        [256, 1, 1],
-        false,
-    )
-}
 
-/// Grouped expert GEMM with staged source codes and group coefficients.
-#[allow(clippy::too_many_arguments)]
-fn moe_gather_u4b(
-    builder: &mut Builder<'_>,
-    base: &GpuAffine,
-    tiles: &BatchTiles,
-    x_half: usize,
-    sums: usize,
-    y: usize,
-    out_rows: usize,
-    cols: usize,
-    config: &Qwen4Config,
-) -> Result<()> {
-    let packed = builder.weight(&base.packed);
-    let scales = builder.weight(&base.scales);
-    let biases = builder.weight(&base.biases);
-    let xtiles = out_rows.div_ceil(256);
-    builder.emit(
-        "moe_gemm_q4_staged_m16n64",
-        Some(8),
-        &[
-            cols as u32,
-            base.group as u32,
-            out_rows as u32,
-            xtiles as u32,
-        ],
-        vec![
-            (packed, 0, base.packed_offset),
-            (scales, 1, base.scales_offset),
-            (biases, 2, base.biases_offset),
-            (x_half, 3, 0),
-            (sums, 4, 0),
-            (y, 5, 0),
-            (tiles.padded, 6, 0),
-            (tiles.counts, 7, 0),
-            (tiles.moe_tiles, 9, 0),
-        ],
-        [1, 1, 1],
-        [128, 1, 1],
-        false,
-    )?;
-    builder.tgmem(18432);
-    let offset = if out_rows == config.moe_intermediate {
-        0
-    } else {
-        16
-    };
-    builder.indirect(tiles.moe_args, offset);
-    Ok(())
-}
 
 // The shape arguments stay flat so every call site reads as one row of numbers.
 #[allow(clippy::too_many_arguments)]
@@ -2417,46 +2131,6 @@ fn gemm_n(
     emit_dense(builder, binds, ld, batch, x_ld, 1, tensor.cols)
 }
 
-/// One logits row per chunk row with a warp per vocab row.
-#[allow(clippy::too_many_arguments)]
-fn head_rows(
-    builder: &mut Builder<'_>,
-    tensor: &GpuAffine,
-    x: usize,
-    x_ld: usize,
-    y: usize,
-    ld: usize,
-    batch: usize,
-) -> Result<()> {
-    let binds = vec![
-        (builder.weight(&tensor.packed), 0, tensor.packed_offset),
-        (builder.weight(&tensor.scales), 1, tensor.scales_offset),
-        (builder.weight(&tensor.biases), 2, tensor.biases_offset),
-        (x, 3, 0),
-        (y, 4, 0),
-    ];
-    let vgroups = tensor.rows.div_ceil(8);
-    // Eight token rows ride one threadgroup, so the weights are read once for all.
-    let mblocks = batch.div_ceil(8);
-    // The kernel reads one contiguous record, so the constants share a record.
-    builder.emit(
-        "head_rows8",
-        Some(5),
-        &[
-            tensor.cols as u32,
-            tensor.group as u32,
-            tensor.rows as u32,
-            batch as u32,
-            x_ld as u32,
-            ld as u32,
-            vgroups as u32,
-        ],
-        binds,
-        [vgroups * mblocks, 1, 1],
-        [256, 1, 1],
-        false,
-    )
-}
 
 /// Dense projection over a half activation buffer for wide prefill chunks.
 fn gemm_half_input(
@@ -3019,16 +2693,14 @@ fn moe_sort(
         )?;
     }
     let xtiles_gate =
-        if tree
+        if !tree && rows <= 8 && config.moe_intermediate == 512 && config.hidden == 2048 {
+            config.moe_intermediate.div_ceil(16)
+        } else if tree
             && rows <= 8
             && tiles.moe_tiled
             && config.moe_intermediate == 512
             && config.hidden == 2048
         {
-            config.moe_intermediate.div_ceil(32)
-        } else if !tree && rows <= 8 && config.moe_intermediate == 512 && config.hidden == 2048 {
-            config.moe_intermediate.div_ceil(16)
-        } else if tree && moe_tree_col_new(tree, rows) {
             config.moe_intermediate.div_ceil(32)
         } else if rows <= 8 {
             config.moe_intermediate.div_ceil(8)
@@ -3121,9 +2793,6 @@ fn moe_sort(
     Ok(())
 }
 
-/// Threadgroups that split one expert's rows; two keeps the grid data-independent.
-const MOE_Z_TILES: u32 = 2;
-
 /// Prefill QSA is wired and validated but not yet profitable with 32-row tiles:
 /// the union of 32 rows' 512 selections covers 100% of 1024 blocks at 4K, 100%
 /// at 2048 blocks and 87% at 8192, so the masked tile costs more than it saves.
@@ -3142,10 +2811,6 @@ fn moe_pad(rows: usize) -> usize {
     if rows <= MOE_SMALL_ROWS { 16 } else { 32 }
 }
 
-fn moe_tree_col_new(tree: bool, rows: usize) -> bool {
-    tree && rows <= 8 && std::env::var_os("OXIDE_MOE_COLNEW").is_some()
-}
-
 fn moe_shared_extra(rows: usize, tiled: bool) -> u32 {
     if !tiled {
         return 1;
@@ -3154,11 +2819,7 @@ fn moe_shared_extra(rows: usize, tiled: bool) -> u32 {
 }
 
 fn moe_tree_pad(rows: usize) -> usize {
-    if std::env::var_os("OXIDE_OLD_PAD").is_some() {
-        8
-    } else {
-        rows.clamp(1, 4)
-    }
+    rows.clamp(1, 4)
 }
 
 /// Wide routed MoE projection on slot-major half rows through the MPP tile.
@@ -3174,7 +2835,6 @@ fn moe_gather_mpp(
     gate: usize,
     slot_scale: usize,
     out_rows: usize,
-    experts: usize,
     mode: u32,
     max_tiles: usize,
     half_out: bool,
@@ -3214,91 +2874,6 @@ fn moe_gather_mpp(
     Ok(())
 }
 
-/// One grouped expert projection over every routed pair.
-#[allow(clippy::too_many_arguments)]
-fn moe_gather(
-    builder: &mut Builder<'_>,
-    base: &GpuAffine,
-    tiles: &BatchTiles,
-    x: usize,
-    x_cols: usize,
-    y: usize,
-    out_rows: usize,
-    x_is_pad: bool,
-    config: &Qwen4Config,
-    fused: bool,
-) -> Result<()> {
-    let packed = builder.weight(&base.packed);
-    let scales = builder.weight(&base.scales);
-    let biases = builder.weight(&base.biases);
-    // Short blocks use the 16-row tile, mid chunks the 32-row one, wide ones the double-buffered 64-row pad.
-    let small = tiles.rows <= MOE_SMALL_ROWS;
-    let mid = tiles.rows <= 512;
-    let wide = !small && !mid;
-    let mut params = vec![
-        x_cols as u32,
-        base.group as u32,
-        out_rows as u32,
-        u32::from(x_is_pad),
-        MOE_Z_TILES,
-    ];
-    // The wide tile can fuse the expert activation into the down gather's stage.
-    if wide {
-        params.push(u32::from(fused));
-    }
-    let mut binds = vec![
-        (packed, 0, base.packed_offset),
-        (scales, 1, base.scales_offset),
-        (biases, 2, base.biases_offset),
-        (x, 3, 0),
-        (y, 4, 0),
-        (tiles.padded, 5, 0),
-        (tiles.counts, 6, 0),
-        (tiles.assign, 7, 0),
-    ];
-    if wide {
-        binds.push((tiles.gate, 9, 0));
-        binds.push((tiles.pw, 10, 0));
-    }
-    builder.emit(
-        if small && tiles.rows <= 8 {
-            "moe_gather_q4_8"
-        } else if small {
-            "moe_gather_q4_16_bf16"
-        } else if mid {
-            "moe_gather_q4_m16d"
-        } else {
-            "moe_gather_q4_n128_k32d"
-        },
-        Some(8),
-        &params,
-        binds,
-        [
-            out_rows.div_ceil(if small { 64 } else { 128 }),
-            config.experts,
-            MOE_Z_TILES as usize,
-        ],
-        [
-            if small {
-                64
-            } else if mid {
-                128
-            } else {
-                256
-            },
-            1,
-            1,
-        ],
-        false,
-    )?;
-    // Both double-buffered tiles stage two K blocks of weights and activations.
-    if mid && !small {
-        builder.tgmem(19456);
-    } else if wide {
-        builder.tgmem(25600);
-    }
-    Ok(())
-}
 
 /// Builds the whole chunk plan for `rows` tokens.
 pub(super) fn plan(
@@ -3355,16 +2930,6 @@ pub(super) fn plan(
     let assignments = rows * top_k;
     let tree_pad = if tree && rows <= 8 { moe_tree_pad(rows) } else { moe_pad(rows) };
     let max_padded = assignments + experts.min(assignments) * (tree_pad - 1);
-    let max_padded_big = assignments + experts.min(assignments) * (moe_pad(rows) - 1);
-    let small_only = std::env::var("OXIDE_SMALL_ONLY").ok();
-    let mp = |name: &str| -> usize {
-        match &small_only {
-            None => max_padded,
-            Some(list) => {
-                if list.split(',').any(|entry| entry == name) { max_padded } else { max_padded_big }
-            }
-        }
-    };
     // A narrow plan splits K over wide projections; a wide plan keeps the low-rank room.
     let split_room = if rows <= SMALL_BATCH {
         4096 * 8
@@ -3557,14 +3122,14 @@ pub(super) fn plan(
         offsets: builder.alloc((experts + 1) * 4)?,
         padded: builder.alloc((experts + 1) * 4)?,
         cursor: builder.alloc((experts + 1) * 4)?,
-        assign: builder.alloc(mp("assign") * 4)?,
+        assign: builder.alloc(max_padded * 4)?,
         slot: builder.alloc(cpad * top_k * 4)?,
-        pw: builder.alloc(mp("pw") * 4)?,
-        gate: builder.alloc(mp("gate") * inter * 4)?,
-        act_h: builder.zeroed((mp("act_h") + 8) * inter * 2)?,
-        act_sums: builder.zeroed(mp("act_sums") * (inter / 32) * 4)?,
+        pw: builder.alloc(max_padded * 4)?,
+        gate: builder.alloc(max_padded * inter * 4)?,
+        act_h: builder.zeroed((max_padded + 8) * inter * 2)?,
+        act_sums: builder.zeroed(max_padded * (inter / 32) * 4)?,
         partial: builder.alloc(
-            (mp("partial") * hidden * if rows > MOE_MID_ROWS && !tree { 2 } else { 4 })
+            (max_padded * hidden * if rows > MOE_MID_ROWS && !tree { 2 } else { 4 })
                 .max(if tree && rows <= 16 { qsa_tree_chunks * rows * q_width * 4 } else { 0 }),
         )?,
         shared_gate: builder.alloc(cpad * inter * 4)?,
@@ -3621,21 +3186,21 @@ pub(super) fn plan(
             cpad * taps.len() * hidden * 4
         })?,
         idx_words,
-        moe_x_h: builder.zeroed((mp("moe_x_h") + 8) * hidden * 2)?,
+        moe_x_h: builder.zeroed((max_padded + 8) * hidden * 2)?,
         moe_x_f: builder.alloc(if rows <= 16 {
-            mp("moe_x_f") * hidden * 4
+            max_padded * hidden * 4
         } else {
             top_k * moe_pad(1) * hidden * 4
         })?,
         act_f: builder.alloc(if rows <= 16 {
-            mp("act_f") * inter * 4
+            max_padded * inter * 4
         } else {
             top_k * moe_pad(1) * inter * 4
         })?,
-        moe_x_sums: builder.zeroed(mp("moe_x_sums") * (hidden / 32) * 4)?,
+        moe_x_sums: builder.zeroed(max_padded * (hidden / 32) * 4)?,
         moe_tiles: builder.alloc(assignments.max(1) * 4)?,
         moe_args: builder.alloc(64)?,
-        moe_chain: builder.zeroed((mp("moe_chain") / 8 + 2) * (1 + config.hidden.div_ceil(64)) * 4)?,
+        moe_chain: builder.zeroed((max_padded / 8 + 2) * (1 + config.hidden.div_ceil(64)) * 4)?,
         tiled_table: builder
             .alloc(wide.max(q_width).max(value_dim).max(config.ple_embed) * 16 * 4 + 1024)?,
         tiled_sums: builder.alloc(
@@ -3644,7 +3209,7 @@ pub(super) fn plan(
                 * 8
                 + 2048,
         )?,
-        tiled_counters: builder.zeroed(512 * 4)?,
+        tiled_counters: builder.dedicated_zeroed(512 * 4)?,
         hyper_gate: builder.alloc(if rows <= 8 { cpad * wide * 4 } else { wide * 4 })?,
         row_tokens: builder.alloc(cpad * 4)?,
         argmax_vals: builder.alloc(cpad * 8 * 4)?,
@@ -3916,8 +3481,7 @@ fn plan_mlp_moe(
         && rows <= MOE_MID_ROWS
         && tiles.moe_tiled
         && inter == 512
-        && hidden == 2048
-        && std::env::var_os("OXIDE_NO_FUSED_SHARED").is_none();
+        && hidden == 2048;
     let shared_tiles = if fuse_shared_tiles {
         rows.div_ceil(moe_pad(rows)) as u32
     } else {
@@ -4132,16 +3696,11 @@ fn plan_mlp_moe(
         )?;
         moe_sort(builder, &tiles, config, rows, false, shared_tiles)?;
     }
-    let moe_mid = rows <= MOE_MID_ROWS;
-    let moe_fused = rows > MOE_MID_ROWS;
-    let gather_tree = std::env::var_os("OXIDE_MOE_GATHER_TREE").is_some() && tiles.tree && rows <= 8;
-    let mpp_tree = std::env::var_os("OXIDE_MOE_MPP_TREE").is_some() && tiles.tree && rows <= 8;
+    // Tiled checkpoints have no packed expert views, so they stay on the tiled grouped kernels.
+    let moe_mid = rows <= MOE_MID_ROWS || tiles.moe_tiled;
+    let moe_fused = rows > MOE_MID_ROWS && !tiles.moe_tiled;
     let fused_shared = fuse_shared_tiles
-        || (!(mpp_tree || gather_tree || std::env::var_os("OXIDE_MOE_COL_ONLY").is_some())
-            && tiles.tree
-            && rows <= 8
-            && inter == 512
-            && hidden == 2048);
+        || (tiles.tree && rows <= 8 && inter == 512 && hidden == 2048);
     if moe_mid {
         if (rows <= 8 && !tiles.tree) && inter == 512 && hidden == 2048 && !force_half_short {
             moe_gather_float_copy(builder, &tiles, tiles.mixed, hidden, rows, top_k)?;
@@ -4187,136 +3746,14 @@ fn plan_mlp_moe(
                 rows,
                 experts,
             )?;
-        } else if gather_tree {
-            moe_gather(
-                builder,
-                &layer.moe.experts_gate[0],
-                &tiles,
-                tiles.mixed,
-                hidden,
-                tiles.gate,
-                inter,
-                false,
-                config,
-                false,
-            )?;
-            moe_gather(
-                builder,
-                &layer.moe.experts_up[0],
-                &tiles,
-                tiles.mixed,
-                hidden,
-                tiles.act_f,
-                inter,
-                false,
-                config,
-                false,
-            )?;
-            builder.emit(
-                "moe_act_slots",
-                Some(6),
-                &[rows as u32, top_k as u32, inter as u32],
-                vec![
-                    (tiles.gate, 0, 0),
-                    (tiles.act_f, 1, 0),
-                    (tiles.pw, 2, 0),
-                    (tiles.act_f, 3, 0),
-                    (tiles.slot, 4, 0),
-                    (tiles.act_h, 6, 0),
-                ],
-                [rows, top_k, inter.div_ceil(256)],
-                [256, 1, 1],
-                false,
-            )?;
-            moe_gather(
-                builder,
-                &layer.moe.experts_down[0],
-                &tiles,
-                tiles.act_f,
-                inter,
-                tiles.partial,
-                hidden,
-                true,
-                config,
-                false,
-            )?;
-        } else if mpp_tree {
-            moe_gather_half_copy(builder, &tiles, tiles.mixed_h, hidden, rows, top_k)?;
-            let max_tiles = rows * top_k;
-            moe_gather_mpp(
-                builder,
-                &layer.moe.experts_gate[0],
-                &tiles,
-                tiles.moe_x_h,
-                hidden,
-                tiles.gate,
-                tiles.gate,
-                tiles.gate,
-                tiles.pw,
-                inter,
-                experts,
-                0,
-                max_tiles,
-                false,
-            )?;
-            moe_gather_mpp(
-                builder,
-                &layer.moe.experts_up[0],
-                &tiles,
-                tiles.moe_x_h,
-                hidden,
-                tiles.gate,
-                tiles.act_h,
-                tiles.gate,
-                tiles.pw,
-                inter,
-                experts,
-                1,
-                max_tiles,
-                false,
-            )?;
-            moe_gather_mpp(
-                builder,
-                &layer.moe.experts_down[0],
-                &tiles,
-                tiles.act_h,
-                inter,
-                tiles.partial,
-                tiles.act_h,
-                tiles.gate,
-                tiles.pw,
-                hidden,
-                experts,
-                2,
-                max_tiles,
-                false,
-            )?;
         } else {
-            moe_gather_half_copy(builder, &tiles, tiles.mixed_h, hidden, rows, top_k)?;
             let use_tiled_tree = tiles.tree
                 && rows <= 8
                 && tiles.moe_tiled
                 && inter == 512
-                && hidden == 2048
-                && !(mpp_tree || gather_tree || std::env::var_os("OXIDE_MOE_COL_ONLY").is_some());
+                && hidden == 2048;
             if use_tiled_tree {
                 let moe = &layer.moe;
-                if std::env::var_os("OXIDE_MOE_TC_TREE").is_some() {
-                    moe_q4_gate_up(
-                        builder,
-                        &moe.experts_gate[0],
-                        &moe.experts_up[0],
-                        moe.gate_tiled.as_ref(),
-                        moe.up_tiled.as_ref(),
-                        moe.shared_gate_tiled.as_ref(),
-                        moe.shared_up_tiled.as_ref(),
-                        &tiles,
-                        hidden,
-                        inter,
-                        rows,
-                        experts,
-                    )?;
-                } else {
                 moe_q4_gate_up_mp_tiled_tree(
                     builder,
                     moe.gate_tiled.as_ref().unwrap(),
@@ -4329,7 +3766,6 @@ fn plan_mlp_moe(
                     rows,
                     experts,
                 )?;
-                }
                 moe_q4_down_mp_tiled_tree(
                     builder,
                     moe.down_tiled.as_ref().unwrap(),
@@ -4341,6 +3777,7 @@ fn plan_mlp_moe(
                     experts,
                 )?;
             } else if rows <= 8 && fused_shared {
+                moe_gather_half_copy(builder, &tiles, tiles.mixed_h, hidden, rows, top_k)?;
                 moe_q4_gate_up_col_tree(
                     builder,
                     &layer.moe.experts_gate[0],
@@ -4364,6 +3801,7 @@ fn plan_mlp_moe(
                     experts,
                 )?;
             } else if rows <= 8 {
+                moe_gather_half_copy(builder, &tiles, tiles.mixed_h, hidden, rows, top_k)?;
                 moe_q4_gate_up_col(
                     builder,
                     &layer.moe.experts_gate[0],
@@ -4385,19 +3823,8 @@ fn plan_mlp_moe(
                     rows,
                     experts,
                 )?;
-            } else if false && tiles.tree && rows <= 16 {
-                moe_q4_chain(
-                    builder,
-                    &layer.moe.experts_gate[0],
-                    &layer.moe.experts_up[0],
-                    &layer.moe.experts_down[0],
-                    &tiles,
-                    hidden,
-                    inter,
-                    rows,
-                    experts,
-                )?;
             } else {
+                moe_gather_half_copy(builder, &tiles, tiles.mixed_h, hidden, rows, top_k)?;
                 let shared_gate_tiled = if fuse_shared_tiles {
                     layer.moe.shared_gate_tiled.as_ref()
                 } else {
@@ -4454,7 +3881,6 @@ fn plan_mlp_moe(
             tiles.gate,
             tiles.pw,
             inter,
-            experts,
             0,
             max_tiles,
             false,
@@ -4470,7 +3896,6 @@ fn plan_mlp_moe(
             tiles.gate,
             tiles.pw,
             inter,
-            experts,
             1,
             max_tiles,
             false,
@@ -4491,13 +3916,11 @@ fn plan_mlp_moe(
             tiles.gate,
             tiles.pw,
             hidden,
-            experts,
             2,
             max_tiles,
             half_partial,
         )?;
     }
-    let moe = &layer.moe;
     if !fused_shared {
         let moe = &layer.moe;
         if rows <= 16 && (!tiles.tree || rows > 8) {
@@ -5186,11 +4609,7 @@ fn plan_gdn(
             false,
         )?;
         builder.emit(
-            if std::env::var_os("OXIDE_GDN_OLD").is_some() {
-                "q4_gdn_scan_chunk"
-            } else {
-                "q4_gdn_scan_lane"
-            },
+            "q4_gdn_scan_lane",
             Some(9),
             &[
                 config.gdn_key() as u32,
@@ -6200,28 +5619,6 @@ fn plan_attn_tree_indexer(
         rows,
     )?;
     builder.emit(
-        "qsa_prepare_queries",
-        Some(3),
-        &[
-            rows as u32,
-            config.qsa_heads as u32,
-            dim as u32,
-            idx_width as u32,
-            pairs as u32,
-            theta,
-            eps,
-        ],
-        vec![
-            (idx_qk, 0, 0),
-            (q_norm, 1, 0),
-            (tiles.idx_q, 2, 0),
-            (tiles.positions, 4, 0),
-        ],
-        [rows, 1, 1],
-        [config.qsa_heads * dim, 1, 1],
-        false,
-    )?;
-    builder.emit(
         "qsa_pool_tree",
         Some(7),
         &[
@@ -6247,6 +5644,31 @@ fn plan_attn_tree_indexer(
         [dim, 1, 1],
         false,
     )?;
+    let per_chunk = (72 / config.qsa_ratio.max(1)).max(1);
+    let dense_short = tree_chunks <= 16 && 16 * per_chunk <= config.qsa_top_blocks();
+    if !dense_short {
+        builder.emit(
+            "qsa_prepare_queries",
+            Some(3),
+            &[
+                rows as u32,
+                config.qsa_heads as u32,
+                dim as u32,
+                idx_width as u32,
+                pairs as u32,
+                theta,
+                eps,
+            ],
+            vec![
+                (idx_qk, 0, 0),
+                (q_norm, 1, 0),
+                (tiles.idx_q, 2, 0),
+                (tiles.positions, 4, 0),
+            ],
+            [rows, 1, 1],
+            [config.qsa_heads * dim, 1, 1],
+            false,
+        )?;
     let blocks = tiles.idx_words * 32;
     builder.emit(
         "qsa_score_tree_hist",
@@ -6313,6 +5735,7 @@ fn plan_attn_tree_indexer(
         [256, 1, 1],
         false,
     )?;
+    builder.tgmem(1024);
     builder.emit(
         "qsa_tree_remap_compact",
         Some(7),
@@ -6330,6 +5753,7 @@ fn plan_attn_tree_indexer(
         [256, 1, 1],
         false,
     )?;
+    }
     builder.emit(
         "qsa_attn_gather_split_tree",
         Some(10),
@@ -6570,7 +5994,6 @@ pub(super) fn plan_tree_commit(
     layers: &[LayerBuf],
     tiles: &BatchTiles,
 ) -> Result<()> {
-    let rows = tiles.rows;
     let commit_positions = if weights.has_lora() {
         tiles.tree_commit_positions
     } else {
@@ -6578,8 +6001,6 @@ pub(super) fn plan_tree_commit(
     };
     let conv_dim = config.gdn_conv_dim();
     let value_heads = config.gdn_value_heads;
-    let scale_q = (1.0f32 / (config.gdn_key_dim as f32).sqrt()).to_bits();
-    let one = 1.0f32.to_bits();
     let group = (value_heads / config.gdn_key_heads) as u32;
     let dim = config.qsa_head_dim;
     let idx_width = (config.qsa_heads + config.qsa_kv_heads) * dim;

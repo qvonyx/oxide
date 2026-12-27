@@ -1086,6 +1086,73 @@ impl HostQuant {
         Ok(())
     }
 
+    /// Fetches rows with pread so parallel callers do not contend on mmap faults.
+    pub(crate) fn prefetch_pread(&self, ids: &[usize]) -> Result<()> {
+        if self.ggml.is_some() || self.memory.as_ref().is_some_and(|memory| memory.owned.is_some()) {
+            return self.prefetch_with_workers(ids, 1);
+        }
+        let mut unique = Vec::new();
+        {
+            let cache = self
+                .cache
+                .lock()
+                .map_err(|_| Qwen4Error::Config("host row cache poisoned".into()))?;
+            let mut seen = std::collections::HashSet::new();
+            for &id in ids {
+                if id >= self.vocab {
+                    return Err(Qwen4Error::Config(format!(
+                        "row {id} outside table of {}",
+                        self.vocab
+                    )));
+                }
+                if !cache.contains(id) && seen.insert(id) {
+                    unique.push(id);
+                }
+            }
+        }
+        if unique.is_empty() {
+            return Ok(());
+        }
+        let words = self.cols / 8;
+        let groups = self.cols / self.group;
+        let mut rows = Vec::with_capacity(unique.len());
+        let mut bytes = 0u64;
+        let mut preads = 0u64;
+        for id in unique {
+            let w_at = self.weight + (id * words * 4) as u64;
+            let s_at = self.scales + (id * groups * 2) as u64;
+            let b_at = self.biases + (id * groups * 2) as u64;
+            let mut packed = vec![0u8; words * 4];
+            let mut scales = vec![0u8; groups * 2];
+            let mut biases = vec![0u8; groups * 2];
+            for (buffer, at) in [
+                (&mut packed, w_at),
+                (&mut scales, s_at),
+                (&mut biases, b_at),
+            ] {
+                self.file
+                    .read_exact_at(buffer, at)
+                    .map_err(|source| Qwen4Error::Read {
+                        path: PathBuf::from("<host quant>"),
+                        source,
+                    })?;
+            }
+            let mut out = Vec::new();
+            dequant_row_into(
+                &packed,
+                &scales,
+                &biases,
+                self.cols,
+                self.group,
+                &mut out,
+            )?;
+            preads += 3;
+            bytes += (words * 4 + groups * 4) as u64;
+            rows.push((id, out));
+        }
+        self.store_rows(rows, preads, bytes)
+    }
+
     /// Returns the unique ids in `ids` that are not in the cache yet.
     pub(crate) fn missing_ids(&self, ids: &[usize]) -> Result<Vec<usize>> {
         let mut unique = Vec::new();
@@ -4113,6 +4180,22 @@ impl Qwen4Model {
         self.weights.wait_ple_prefetch(tokens);
     }
 
+    /// Prefetches root PLE rows while draft GPU work runs.
+    pub fn prefetch_ple_root(&mut self, token: u32) -> Result<()> {
+        if let Ok(gpu) = self.gpu.as_ref() {
+            gpu.prefetch_ple_root(token)?;
+        }
+        Ok(())
+    }
+
+    /// Prefetches PLE rows for a predicted tree path during draft GPU work.
+    pub fn prefetch_ple_path(&mut self, tokens: &[u32]) -> Result<()> {
+        if let Ok(gpu) = self.gpu.as_ref() {
+            gpu.prefetch_ple_path(tokens)?;
+        }
+        Ok(())
+    }
+
     /// Loads a checkpoint with KV sized for `context` tokens.
     ///
     /// # Errors
@@ -5850,37 +5933,91 @@ pub(crate) fn moe_forward(
         *value *= scale;
     }
 
-    let mut jobs = Vec::with_capacity(config.top_k * 2);
-    for &expert in chosen {
-        jobs.push(GemvJob {
-            tensor: &weights.experts_gate[expert],
-            x,
-        });
-        jobs.push(GemvJob {
-            tensor: &weights.experts_up[expert],
-            x,
-        });
-    }
-    let mut projected = batch(device, &jobs)?;
-    let mut activated = Vec::with_capacity(config.top_k);
-    for _ in 0..config.top_k {
-        let gate = projected.remove(0);
-        let up = projected.remove(0);
-        let mut values = vec![0.0f32; config.moe_intermediate];
-        for index in 0..config.moe_intermediate {
-            values[index] = silu(gate[index]) * up[index];
+    let tiled = match (&weights.gate_tiled, &weights.up_tiled, &weights.down_tiled) {
+        (Some(gate), Some(up), Some(down)) => Some((gate, up, down)),
+        _ => None,
+    };
+    let down = if let Some((gate_tiled, up_tiled, down_tiled)) = tiled {
+        let mut activated = Vec::with_capacity(config.top_k);
+        let mut projected = Vec::with_capacity(config.top_k * 2);
+        for &expert in chosen {
+            let first = expert * config.moe_intermediate;
+            let gate = oxide_ops::quant_kernels::gemv_tiled4_rows(
+                device,
+                &gate_tiled.plane,
+                &gate_tiled.meta,
+                first,
+                config.moe_intermediate,
+                config.hidden,
+                x,
+            )?;
+            let up = oxide_ops::quant_kernels::gemv_tiled4_rows(
+                device,
+                &up_tiled.plane,
+                &up_tiled.meta,
+                first,
+                config.moe_intermediate,
+                config.hidden,
+                x,
+            )?;
+            projected.push(gate);
+            projected.push(up);
         }
-        activated.push(values);
-    }
-    let down_jobs: Vec<GemvJob<'_>> = chosen
-        .iter()
-        .zip(activated.iter())
-        .map(|(&expert, x)| GemvJob {
-            tensor: &weights.experts_down[expert],
-            x,
-        })
-        .collect();
-    let down = batch(device, &down_jobs)?;
+        for _ in 0..config.top_k {
+            let gate = projected.remove(0);
+            let up = projected.remove(0);
+            let mut values = vec![0.0f32; config.moe_intermediate];
+            for index in 0..config.moe_intermediate {
+                values[index] = silu(gate[index]) * up[index];
+            }
+            activated.push(values);
+        }
+        let mut down = Vec::with_capacity(config.top_k);
+        for (&expert, values) in chosen.iter().zip(activated.iter()) {
+            down.push(oxide_ops::quant_kernels::gemv_tiled4_rows(
+                device,
+                &down_tiled.plane,
+                &down_tiled.meta,
+                expert * config.hidden,
+                config.hidden,
+                config.moe_intermediate,
+                values,
+            )?);
+        }
+        down
+    } else {
+        let mut jobs = Vec::with_capacity(config.top_k * 2);
+        for &expert in chosen {
+            jobs.push(GemvJob {
+                tensor: &weights.experts_gate[expert],
+                x,
+            });
+            jobs.push(GemvJob {
+                tensor: &weights.experts_up[expert],
+                x,
+            });
+        }
+        let mut projected = batch(device, &jobs)?;
+        let mut activated = Vec::with_capacity(config.top_k);
+        for _ in 0..config.top_k {
+            let gate = projected.remove(0);
+            let up = projected.remove(0);
+            let mut values = vec![0.0f32; config.moe_intermediate];
+            for index in 0..config.moe_intermediate {
+                values[index] = silu(gate[index]) * up[index];
+            }
+            activated.push(values);
+        }
+        let down_jobs: Vec<GemvJob<'_>> = chosen
+            .iter()
+            .zip(activated.iter())
+            .map(|(&expert, x)| GemvJob {
+                tensor: &weights.experts_down[expert],
+                x,
+            })
+            .collect();
+        batch(device, &down_jobs)?
+    };
     let mut routed = vec![0.0f32; config.hidden];
     for (values, weight) in down.iter().zip(expert_weights.iter()) {
         for index in 0..config.hidden {

@@ -56,6 +56,8 @@ pub trait ChatModel {
     fn warm_tree_rows(&mut self, _rows: &[usize]) {}
     /// Joins prompt row prefetches started before admission.
     fn wait_prompt_prefetch(&self, _tokens: &[u32]) {}
+    /// Prefetches PLE rows for a predicted tree path during draft GPU work.
+    fn prefetch_ple_path(&mut self, _tokens: &[u32]) {}
     /// Runs every prompt token and returns the last logits.
     fn prefill(&mut self, tokens: &[u32]) -> std::result::Result<Vec<f32>, String>;
     /// Runs one token and returns the logits.
@@ -200,6 +202,10 @@ impl ChatModel for Qwen4Model {
 
     fn wait_prompt_prefetch(&self, tokens: &[u32]) {
         Qwen4Model::wait_prompt_prefetch(self, tokens);
+    }
+
+    fn prefetch_ple_path(&mut self, tokens: &[u32]) {
+        let _ = Qwen4Model::prefetch_ple_path(self, tokens);
     }
 
     fn prefill(&mut self, tokens: &[u32]) -> std::result::Result<Vec<f32>, String> {
@@ -1126,6 +1132,14 @@ impl SlotEngine {
             return;
         }
         // Draft work runs on the draft queue while the target encodes its cached verify plan.
+        let mut ple_path = self
+            .proposer
+            .as_ref()
+            .map_or_else(Vec::new, |proposer| proposer.ple_prefetch_path());
+        if ple_path.is_empty() {
+            ple_path.push(root);
+        }
+        self.model_mut().prefetch_ple_path(&ple_path);
         let _ = self.model_mut().pre_encode_tree_verify();
         let tree: Option<TreeProposal> = {
             let Some(proposer) = self.proposer.as_mut() else {
@@ -1300,12 +1314,14 @@ impl SlotEngine {
                 self.finished = Some(FinishReason::Cancelled);
                 return Turn::Finished;
             }
-            eprintln!(
-                "restored checkpoint at {} for prompt {} in {:?}",
-                checkpoint.position(),
-                prompt.len(),
-                restore_start.elapsed()
-            );
+            if prefill_timing {
+                eprintln!(
+                    "restored checkpoint at {} for prompt {} in {:?}",
+                    checkpoint.position(),
+                    prompt.len(),
+                    restore_start.elapsed()
+                );
+            }
             self.prefilled = checkpoint.position();
             restored = Some(checkpoint);
         }
@@ -1320,10 +1336,10 @@ impl SlotEngine {
             if let Some(logits) = stored_logits {
                 let mut restored_draft = false;
                 if let Some(checkpoint) = restored.as_ref() {
-                    let words = checkpoint.draft();
+                    let words = checkpoint.draft_ref();
                     if !words.is_empty() {
                         if let Some(proposer) = self.proposer.as_mut() {
-                            if proposer.restore_prefix(&words).is_ok() {
+                            if proposer.restore_prefix(words).is_ok() {
                                 restored_draft = true;
                             }
                         }
@@ -1370,10 +1386,10 @@ impl SlotEngine {
         // Restore draft rings from the checkpoint when they cover the same prefix.
         let mut restored_draft = false;
         if let Some(checkpoint) = restored.as_ref() {
-            let words = checkpoint.draft();
+            let words = checkpoint.draft_ref();
             if !words.is_empty() {
                 if let Some(proposer) = self.proposer.as_mut() {
-                    if proposer.restore_prefix(&words).is_ok() {
+                    if proposer.restore_prefix(words).is_ok() {
                         restored_draft = true;
                     }
                 }
@@ -1567,7 +1583,7 @@ impl SlotEngine {
                     if is_final {
                         final_draft = Some(snapshot);
                     } else {
-                        rollings.push(self.model().checkpoint().with_draft(snapshot));
+                        rollings.push(self.model().checkpoint().with_draft_cached(snapshot));
                     }
                 } else {
                     proposer_ok = false;
@@ -1585,7 +1601,7 @@ impl SlotEngine {
         }
         let mut checkpoint = self.model().checkpoint();
         if let Some(draft) = final_draft {
-            checkpoint = checkpoint.with_draft(draft);
+            checkpoint = checkpoint.with_draft_cached(draft);
         }
         checkpoint = checkpoint.with_logits(last_logits.clone());
         self.prompt_checkpoint = Some(checkpoint);
@@ -1668,7 +1684,7 @@ impl SlotEngine {
         if prefix_fed {
             if let Some(proposer) = self.proposer.as_mut() {
                 match proposer.snapshot_prefix() {
-                    Ok(Some(snapshot)) => checkpoint = checkpoint.with_draft(snapshot),
+                    Ok(Some(snapshot)) => checkpoint = checkpoint.with_draft_cached(snapshot),
                     _ => {
                         prefix_fed = false;
                         self.tree_mode = false;
@@ -1830,6 +1846,7 @@ fn run(
             let pattern = [220u32, 15, 42, 7, 1234, 99, 8, 77];
             let tokens: Vec<u32> = pattern.iter().copied().cycle().take(640).collect();
             let mut warmed_tree = false;
+            let mut warm_tree = None;
             let warm = model.prefill_taps_window(&tokens, 2048);
             // Two extra passes stabilize clocks while reusing the same warm plan.
             for _ in 0..2 {
@@ -1868,6 +1885,9 @@ fn run(
                         warmed_tree = model
                             .verify_tree_only(&tree.tokens, &tree.ancestors, &tree.depths)
                             .is_ok();
+                        if warmed_tree {
+                            warm_tree = Some((tree.tokens, tree.ancestors, tree.depths));
+                        }
                     }
                 }
             }
@@ -1879,7 +1899,24 @@ fn run(
                     .map(|row| (1u32 << (row + 1)) - 1)
                     .collect();
                 let depths: Vec<u16> = (0..tree_tokens.len()).map(|row| row as u16).collect();
-                let _ = model.verify_tree_only(&tree_tokens, &ancestors, &depths);
+                let ok = model.verify_tree_only(&tree_tokens, &ancestors, &depths).is_ok();
+                if ok {
+                    warmed_tree = true;
+                    warm_tree = Some((tree_tokens.to_vec(), ancestors, depths));
+                }
+            }
+            // Sustained tree verify passes lift decode clocks above the prefill-only warmup.
+            if warmed_tree && std::env::var_os("OXIDE_VERIFY_SPLIT").is_none() {
+                if let Some((tree_tokens, ancestors, depths)) = warm_tree {
+                    for _ in 0..240 {
+                        if model
+                            .verify_tree_only(&tree_tokens, &ancestors, &depths)
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
             }
             model.warm_plans(&[32, 128]);
             model.reset_for_reuse();

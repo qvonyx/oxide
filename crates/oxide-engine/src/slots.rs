@@ -566,6 +566,8 @@ impl<S> Scheduler<S> {
             // A checkpoint can stand for a prefix shorter than the full slot.
             let len = checkpoint.position().min(tokens.len());
             if len > 0 {
+                // Decode draft rings once when parking, so hot restores stay flat.
+                let _ = checkpoint.draft_ref();
                 self.cache.insert(&tokens[..len], checkpoint);
             }
         }

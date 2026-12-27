@@ -309,6 +309,12 @@ pub trait TreeProposer: Proposer {
         0
     }
 
+    /// Best-effort root-to-leaf token path being drafted, for PLE row prefetch.
+    #[must_use]
+    fn ple_prefetch_path(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
     /// Records the last rows of a prefix, ending at absolute position `end`.
     ///
     /// # Errors

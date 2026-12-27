@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "rubric": "tests/bench/quality-rubric.json",
+  "reviewed": [
+    {
+      "name": "splash-8192",
+      "engine": "splash",
+      "response_file": "tests/bench/quality/splash-8192.json",
+      "response_sha256": "5f260f6c4a4cb84261d07e973816159ee98f9cd55d4644b42cc1877415374d18",
+      "finish_reason": "stop",
+      "completion_tokens": 6383,
+      "prompt_tokens": 525,
+      "valid_findings": [
+        "shared-stats-race",
+        "waitgroup-add-in-goroutine",
+        "dedupe-buffer-alias",
+        "unbounded-goroutines",
+        "short-word-filter",
+        "normalize-error-ignored",
+        "trim-cutset-incomplete"
+      ],
+      "false_positives": [
+        "caller-input-alias",
+        "wordstats-mutable-map"
+      ],
+      "notes": "Reviewed from the complete stop response. It misses the byte-vs-rune observation but covers the core concurrency, allocation, and input-validation bugs."
+    },
+    {
+      "name": "oxide-8192",
+      "engine": "oxide",
+      "response_file": "tests/bench/quality/oxide-8192.json",
+      "response_sha256": "6fa91beb498f951e1e4234b73aff4ee765141dc0627ffe93e34e3de3d709e182",
+      "finish_reason": "stop",
+      "completion_tokens": 5622,
+      "prompt_tokens": 525,
+      "valid_findings": [
+        "shared-stats-race",
+        "waitgroup-add-in-goroutine",
+        "dedupe-buffer-alias",
+        "unbounded-goroutines",
+        "short-word-filter",
+        "byte-length-unicode",
+        "normalize-error-ignored",
+        "trim-cutset-incomplete"
+      ],
+      "false_positives": [
+        "wordstats-mutable-map"
+      ],
+      "notes": "Reviewed complete stop response after dense QSA short-tree remap fix. Covers all eight rubric findings; exported mutable map field is the only false-positive claim."
+    }
+  ]
+}

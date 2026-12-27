@@ -1555,6 +1555,7 @@ kernel void dense_gemm_r8_fused(device const float *table [[buffer(0)]],
     const uint plane_tile = local;
     const uint plane_row = base % kTileRows;
     threadgroup float2 coefs[256];
+    threadgroup float4 tiled[512];
     threadgroup uint arrival;
     float2 *cu = coefs + sg * 64u;
     const uint first = u0 * 4u;
@@ -1575,13 +1576,19 @@ kernel void dense_gemm_r8_fused(device const float *table [[buffer(0)]],
                 p0[nf] + kTileRows * 16u + 4u * c);
         }
     };
-    const device vec<float, 8> *xt =
-        reinterpret_cast<device const vec<float, 8> *>(table + ulong(first) * kSpanValues);
+    const device float4 *table4 = reinterpret_cast<const device float4 *>(
+        table + ulong(first) * kSpanValues);
     const device float *s32 = sums + dense_sums32_offset(K) + ulong(first) * kSpanSums;
     float2 acc[2] = {float2(0.0f), float2(0.0f)};
     load(cur);
     for (uint u = u0; u < u1; ++u) {
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const ulong span_base = ulong(u - u0) * 4ul * 128ul;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint at = tid + j * 128u;
+            tiled[at] = table4[span_base + at];
+        }
         #pragma unroll
         for (uint i = 0u; i < 2u; ++i) {
             const uint e = lane + 32u * i;
@@ -1596,7 +1603,7 @@ kernel void dense_gemm_r8_fused(device const float *table [[buffer(0)]],
                 cu[e] = float2(s, b);
             }
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint us = 0u; us < 4u; ++us) {
             const bool more = us + 1u < 4u || u + 1u < u1;
@@ -1628,15 +1635,19 @@ kernel void dense_gemm_r8_fused(device const float *table [[buffer(0)]],
                     sum = *reinterpret_cast<device const float2 *>(s32 + 8u + fn);
                     sum += *reinterpret_cast<device const float2 *>(s32 + fn);
                 }
-                const vec<float, 8> bq = xt[(8u * q + fm) * 4u + c];
+                const uint ti = (8u * q + fm) * 4u + c;
+                const float4 ta = tiled[(us * 64u + ti) * 2u];
+                const float4 tb = tiled[(us * 64u + ti) * 2u + 1u];
+                const float2 bqv[4] = {
+                    float2(ta.x, ta.y), float2(ta.z, ta.w),
+                    float2(tb.x, tb.y), float2(tb.z, tb.w),
+                };
                 #pragma unroll
                 for (uint nf = 0u; nf < 2u; ++nf) {
                     float2 dot = float2(0.0f);
                     #pragma unroll
                     for (uint f = 0u; f < 4u; ++f) {
-                        const float2 bp =
-                            reinterpret_cast<thread const float2 *>(&bq)[f];
-                        dense_mma(dot, a[nf][f], bp);
+                        dense_mma(dot, a[nf][f], bqv[f]);
                     }
                     acc[nf] = fma(dot, cs[nf].x, acc[nf]);
                     if (closes) {
@@ -1644,7 +1655,6 @@ kernel void dense_gemm_r8_fused(device const float *table [[buffer(0)]],
                     }
                 }
             }
-            xt += kSpanValues / 8u;
             s32 += kSpanSums;
             if (more) {
                 #pragma unroll
@@ -1726,6 +1736,7 @@ kernel void dense_gemm_r8_n8(device const float *table [[buffer(0)]],
     const uint plane_row = ((mapped & 1u) * 32u) + sg * 8u;
     const uint base = tg.x * 32u + sg * 8u;
     threadgroup float2 coefs[256];
+    threadgroup float4 tiled[512];
     threadgroup uint arrival;
     float2 *cu = coefs + sg * 64u;
     const uint first = u0 * 4u;
@@ -1738,13 +1749,19 @@ kernel void dense_gemm_r8_n8(device const float *table [[buffer(0)]],
         ch[0] = *reinterpret_cast<device const uint *>(p0 + 4u * c);
         ch[1] = *reinterpret_cast<device const uint *>(p0 + kTileRows * 16u + 4u * c);
     };
-    const device vec<float, 8> *xt =
-        reinterpret_cast<device const vec<float, 8> *>(table + ulong(first) * kSpanValues);
+    const device float4 *table4 = reinterpret_cast<const device float4 *>(
+        table + ulong(first) * kSpanValues);
     const device float *s32 = sums + dense_sums32_offset(K) + ulong(first) * kSpanSums;
     float2 acc = float2(0.0f);
     load(cur);
     for (uint u = u0; u < u1; ++u) {
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const ulong span_base = ulong(u - u0) * 4ul * 128ul;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint at = tid + j * 128u;
+            tiled[at] = table4[span_base + at];
+        }
         #pragma unroll
         for (uint i = 0u; i < 2u; ++i) {
             const uint e = lane + 32u * i;
@@ -1759,7 +1776,7 @@ kernel void dense_gemm_r8_n8(device const float *table [[buffer(0)]],
                 cu[e] = float2(s, b);
             }
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint us = 0u; us < 4u; ++us) {
             const bool more = us + 1u < 4u || u + 1u < u1;
@@ -1777,17 +1794,21 @@ kernel void dense_gemm_r8_n8(device const float *table [[buffer(0)]],
                     sum = *reinterpret_cast<device const float2 *>(s32 + 8u + fn);
                     sum += *reinterpret_cast<device const float2 *>(s32 + fn);
                 }
-                const vec<float, 8> bq = xt[(8u * q + fm) * 4u + c];
+                const uint ti = (8u * q + fm) * 4u + c;
+                const float4 ta = tiled[(us * 64u + ti) * 2u];
+                const float4 tb = tiled[(us * 64u + ti) * 2u + 1u];
+                const float2 bqv[4] = {
+                    float2(ta.x, ta.y), float2(ta.z, ta.w),
+                    float2(tb.x, tb.y), float2(tb.z, tb.w),
+                };
                 float2 dot = float2(0.0f);
                 #pragma unroll
                 for (uint f = 0u; f < 4u; ++f) {
-                    const float2 bp = reinterpret_cast<thread const float2 *>(&bq)[f];
-                    dense_mma(dot, a[f], bp);
+                    dense_mma(dot, a[f], bqv[f]);
                 }
                 acc = fma(dot, cs.x, acc);
                 if (closes) acc = fma(sum, cs.y, acc);
             }
-            xt += kSpanValues / 8u;
             s32 += kSpanSums;
             if (more) { cur[0] = nxt[0]; cur[1] = nxt[1]; }
         }
@@ -2255,6 +2276,7 @@ kernel void dense_gemm_r8_x2(device const float *table [[buffer(0)]],
     const uint plane_row = (sg & 1u) * 32u;
     const uint limit = min(stride, tiles64 * 64u);
     threadgroup float2 coefs[4 * 128];
+    threadgroup float4 tiled[512];
     threadgroup uint arrival;
     float2 *cu = coefs + sg * 128u;
     const uint first = u0 * 4u;
@@ -2275,14 +2297,20 @@ kernel void dense_gemm_r8_x2(device const float *table [[buffer(0)]],
                 p0[nf] + kTileRows * 16u + 4u * c);
         }
     };
-    const device vec<float, 8> *xt =
-        reinterpret_cast<device const vec<float, 8> *>(table + ulong(first) * kSpanValues);
+    const device float4 *table4 = reinterpret_cast<const device float4 *>(
+        table + ulong(first) * kSpanValues);
     const device float *s32 = sums + dense_sums32_offset(K) +
                               ulong(first) * kSpanSums;
     float2 acc[4] = {float2(0.0f), float2(0.0f), float2(0.0f), float2(0.0f)};
     load(cur);
     for (uint u = u0; u < u1; ++u) {
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const ulong span_base = ulong(u - u0) * 4ul * 128ul;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint at = tid + j * 128u;
+            tiled[at] = table4[span_base + at];
+        }
         #pragma unroll
         for (uint i = 0u; i < 4u; ++i) {
             const uint e = lane + 32u * i;
@@ -2295,7 +2323,7 @@ kernel void dense_gemm_r8_x2(device const float *table [[buffer(0)]],
             const float b = float(as_type<bfloat>(ushort(mt >> 16u)));
             cu[e] = float2(s, b);
         }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint us = 0u; us < 4u; ++us) {
             const bool more = us + 1u < 4u || u + 1u < u1;
@@ -2327,14 +2355,19 @@ kernel void dense_gemm_r8_x2(device const float *table [[buffer(0)]],
                     sum = *reinterpret_cast<device const float2 *>(s32 + 8u + fn);
                     sum += *reinterpret_cast<device const float2 *>(s32 + fn);
                 }
-                const vec<float, 8> bq = xt[(8u * q + fm) * 4u + c];
+                const uint ti = (8u * q + fm) * 4u + c;
+                const float4 ta = tiled[(us * 64u + ti) * 2u];
+                const float4 tb = tiled[(us * 64u + ti) * 2u + 1u];
+                const float2 bqv[4] = {
+                    float2(ta.x, ta.y), float2(ta.z, ta.w),
+                    float2(tb.x, tb.y), float2(tb.z, tb.w),
+                };
                 #pragma unroll
                 for (uint nf = 0u; nf < 4u; ++nf) {
                     float2 dot = float2(0.0f);
                     #pragma unroll
                     for (uint f = 0u; f < 4u; ++f) {
-                        const float2 bp = reinterpret_cast<thread const float2 *>(&bq)[f];
-                        dense_mma(dot, a[nf][f], bp);
+                        dense_mma(dot, a[nf][f], bqv[f]);
                     }
                     acc[nf] = fma(dot, cs[nf].x, acc[nf]);
                     if (closes) {
@@ -2342,7 +2375,6 @@ kernel void dense_gemm_r8_x2(device const float *table [[buffer(0)]],
                     }
                 }
             }
-            xt += kSpanValues / 8u;
             s32 += kSpanSums;
             if (more) {
                 #pragma unroll
@@ -2911,6 +2943,236 @@ kernel void dense_gemm_r8_q8_g4(device const float *table [[buffer(0)]],
                     #pragma unroll
                     for (uint f = 0u; f < 4u; ++f) {
                         a[nf][f] = dense_operand8(cur[nf][q], f);
+                    }
+                }
+                float2 cs[2];
+                #pragma unroll
+                for (uint nf = 0u; nf < 2u; ++nf) {
+                    cs[nf] = cu[us * 16u + nf * 8u + fm];
+                }
+                const bool closes = q == 1u;
+                #pragma unroll
+                for (uint gg = 0u; gg < 4u; ++gg) {
+                    const uint g = gbase + gg;
+                    if (g >= group_count) {
+                        continue;
+                    }
+                    const device vec<float, 8> *xt = reinterpret_cast<device const vec<float, 8> *>(
+                        table + ulong(g) * table_group + ulong(span_idx) * kSpanValues);
+                    const vec<float, 8> bq = xt[(8u * q + fm) * 4u + c];
+                    float2 sum = float2(0.0f);
+                    if (closes) {
+                        const device float *s32 = sums + ulong(g) * sums_group +
+                            dense_sums32_offset(K) + ulong(span_idx) * kSpanSums;
+                        sum = *reinterpret_cast<const device float2 *>(s32 + 8u + fn);
+                        sum += *reinterpret_cast<const device float2 *>(s32 + fn);
+                    }
+                    #pragma unroll
+                    for (uint nf = 0u; nf < 2u; ++nf) {
+                        float2 dot = float2(0.0f);
+                        #pragma unroll
+                        for (uint f = 0u; f < 4u; ++f) {
+                            const float2 bp =
+                                reinterpret_cast<thread const float2 *>(&bq)[f];
+                            dense_mma(dot, a[nf][f], bp);
+                        }
+                        acc[gg][nf] = fma(dot, cs[nf].x, acc[gg][nf]);
+                        if (closes) {
+                            acc[gg][nf] = fma(sum, cs[nf].y, acc[gg][nf]);
+                        }
+                    }
+                }
+            }
+            if (more) {
+                #pragma unroll
+                for (uint nf = 0u; nf < 2u; ++nf) {
+                    cur[nf][0] = nxt[nf][0];
+                    cur[nf][1] = nxt[nf][1];
+                }
+            }
+        }
+    }
+    if (splits > 1u) {
+        device atomic_uint *counter = reinterpret_cast<device atomic_uint *>(
+            counters + tg.x + tg.z * map_lead);
+        #pragma unroll
+        for (uint gg = 0u; gg < 4u; ++gg) {
+            const uint g = gbase + gg;
+            if (g >= group_count) {
+                continue;
+            }
+            #pragma unroll
+            for (uint nf = 0u; nf < 2u; ++nf) {
+                const uint col = base + nf * 8u + fm;
+                const uint row = g * 8u + fn;
+                if (row < batch) {
+                    device float *slot = partials +
+                        (ulong(tg.y) * ulong(batch) + ulong(row)) * ulong(stride) + ulong(col);
+                    slot[0] = acc[gg][nf].x;
+                    if (row + 1u < batch) {
+                        slot[stride] = acc[gg][nf].y;
+                    }
+                }
+            }
+        }
+        if (!dense_split_arrive_last(counter, splits, tid, &arrival)) {
+            return;
+        }
+        #pragma unroll
+        for (uint gg = 0u; gg < 4u; ++gg) {
+            const uint g = gbase + gg;
+            if (g >= group_count) {
+                continue;
+            }
+            #pragma unroll
+            for (uint nf = 0u; nf < 2u; ++nf) {
+                const uint col = base + nf * 8u + fm;
+                const uint row = g * 8u + fn;
+                if (row >= batch) {
+                    continue;
+                }
+                float2 total = float2(0.0f);
+                for (uint s = 0u; s < splits; ++s) {
+                    float2 other = acc[gg][nf];
+                    if (s != tg.y) {
+                        device const float *slot = partials +
+                            (ulong(s) * ulong(batch) + ulong(row)) * ulong(stride) + ulong(col);
+                        other = float2(slot[0], row + 1u < batch ? slot[stride] : 0.0f);
+                    }
+                    total += other;
+                }
+                acc[gg][nf] = total;
+            }
+        }
+        if (tid == 0u) {
+            atomic_store_explicit(counter, 0u, memory_order_relaxed);
+        }
+    }
+    #pragma unroll
+    for (uint gg = 0u; gg < 4u; ++gg) {
+        const uint g = gbase + gg;
+        if (g >= group_count) {
+            continue;
+        }
+        #pragma unroll
+        for (uint nf = 0u; nf < 2u; ++nf) {
+            const uint col = base + nf * 8u + fm;
+            const uint row = g * 8u + fn;
+            if (col < stride) {
+                if (row < batch) {
+                    out[ulong(row) * ulong(stride) + ulong(col)] = acc[gg][nf].x;
+                }
+                if (row + 1u < batch) {
+                    out[ulong(row + 1u) * ulong(stride) + ulong(col)] = acc[gg][nf].y;
+                }
+            }
+        }
+    }
+}
+
+// Four eight-row groups per threadgroup for 4-bit tiled weights.
+// p = [input_size, batch, out_stride, splits, map_lead, map_tail]
+kernel void dense_gemm_r8_q4_g4(device const float *table [[buffer(0)]],
+                                device const float *sums [[buffer(1)]],
+                                device const uchar *plane0 [[buffer(2)]],
+                                device const uint *meta [[buffer(3)]],
+                                device float *out [[buffer(4)]],
+                                device float *partials [[buffer(5)]],
+                                device uint *counters [[buffer(6)]],
+                                constant uint *p [[buffer(7)]],
+                                uint3 tg [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint sg [[simdgroup_index_in_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    const uint K = p[0];
+    const uint batch = p[1];
+    const uint stride = p[2];
+    const uint splits = p[3];
+    const uint group_count = (batch + 7u) / 8u;
+    const uint gbase = tg.z * 4u;
+    if (gbase >= group_count) {
+        return;
+    }
+    const uint spans = K / kSpanInputs;
+    const uint groups = K / 32u;
+    const uint units = spans / 4u;
+    const uint u0 = tg.y * units / splits;
+    const uint u1 = (tg.y + 1u) * units / splits;
+    const DenseLane l = dense_lane_map(lane);
+    const uint fm = l.fm;
+    const uint fn = l.fn;
+    const uint c = fn >> 1u;
+    const uint map_lead = p[4];
+    const uint map_tail = p[5];
+    const uint base = tg.x * kTileColumns + sg * kRegisterColumns;
+    const uint plane_tile = tg.x < map_lead ? tg.x : (map_tail + tg.x - map_lead);
+    const uint plane_row = base % kTileRows;
+    threadgroup float2 coefs[256];
+    threadgroup uint arrival;
+    float2 *cu = coefs + sg * 64u;
+    const uint first = u0 * 4u;
+    device const uchar *p0[2];
+    #pragma unroll
+    for (uint nf = 0u; nf < 2u; ++nf) {
+        const ulong at = (ulong(plane_tile) * groups + 2ul * first) * kTileRows +
+                         plane_row + nf * 8u + fm;
+        p0[nf] = plane0 + at * 16ul;
+    }
+    uint cur[2][2];
+    uint nxt[2][2];
+    const auto load = [&](thread uint (&ch)[2][2]) {
+        #pragma unroll
+        for (uint nf = 0u; nf < 2u; ++nf) {
+            ch[nf][0] = *reinterpret_cast<device const uint *>(p0[nf] + 4u * c);
+            ch[nf][1] = *reinterpret_cast<device const uint *>(
+                p0[nf] + kTileRows * 16u + 4u * c);
+        }
+    };
+    const ulong sums_group = dense_sums_per_tile(K);
+    const ulong table_group = ulong(K) * 8ul;
+    float2 acc[4][2];
+    #pragma unroll
+    for (uint gg = 0u; gg < 4u; ++gg) {
+        acc[gg][0] = float2(0.0f);
+        acc[gg][1] = float2(0.0f);
+    }
+    load(cur);
+    for (uint u = u0; u < u1; ++u) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint i = 0u; i < 2u; ++i) {
+            const uint e = lane + 32u * i;
+            if (e < 64u) {
+                const uint col_local = e & 15u;
+                const uint j = e >> 4u;
+                const uint column = plane_row + col_local;
+                const uint mt = meta[(ulong(plane_tile) * (K / 64u) + (u * 4u + j)) *
+                                         kTileRows + column];
+                const float s = float(as_type<bfloat>(ushort(mt & 0xFFFFu)));
+                const float b = float(as_type<bfloat>(ushort(mt >> 16u)));
+                cu[e] = float2(s, b);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint us = 0u; us < 4u; ++us) {
+            const bool more = us + 1u < 4u || u + 1u < u1;
+            #pragma unroll
+            for (uint nf = 0u; nf < 2u; ++nf) {
+                p0[nf] += 2u * kTileRows * 16u;
+            }
+            if (more) {
+                load(nxt);
+            }
+            const uint span_idx = u * 4u + us;
+            #pragma unroll
+            for (uint q = 0u; q < 2u; ++q) {
+                half2 a[2][4];
+                #pragma unroll
+                for (uint nf = 0u; nf < 2u; ++nf) {
+                    #pragma unroll
+                    for (uint f = 0u; f < 4u; ++f) {
+                        a[nf][f] = dense_operand(cur[nf][q], f);
                     }
                 }
                 float2 cs[2];

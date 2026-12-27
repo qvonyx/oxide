@@ -16,11 +16,11 @@
 Integration tests are colocated with their crates under `crates/*/tests/`. Unit tests live in crate source modules with `#[cfg(test)]`. This root `tests/` directory has two subdirectories in the current checkout:
 
 - `tests/golden/`: tracked golden artifacts such as `qwen4_source_dequant.json` and a `.gitkeep`.
-- `tests/bench/`: output directory for benchmark matrices, quantization ladder output, conformance prompts and the `bench-compare.py` engine reports (`splash-parity.json`, `splash-parity.md`) plus `floors.json` regression rules.
+- `tests/bench/`: output directory for benchmark matrices, quantization ladder output, conformance prompts and engine reports (`splash-parity.json`, `splash-parity.md`) plus `floors.json` regression rules, `quality-rubric.json`, `quality-review.json`, `score-quality.py` and reviewed quality responses under `quality/`.
 
 Several source paths refer to `tests/floors/` schema and floor files, `tests/bench/0.3.0.json`, `tests/bench/conformance-prompts.json`, and `tests/fixtures/qwen4-35b-a3b`. Those paths are absent in this checkout and are documented as unresolved gaps rather than invented fixtures.
 
-`scripts/conformance-mlx.py` produces external reference logit dumps for use with `oxide-cli model conform-check`, and `scripts/bench-compare.py` runs the cold/hot Oxide versus Splash benchmark and writes results into `tests/bench/`; see [scripts/README.md](../scripts/README.md).
+`scripts/conformance-mlx.py` produces external reference logit dumps for use with `oxide-cli model conform-check`, `scripts/bench-compare.py` runs the cold/hot Oxide versus Splash benchmark, and `scripts/bench-scenarios.py` measures unique and shared-prefix prompts; see [scripts/README.md](../scripts/README.md). `tests/bench/score-quality.py` validates reviewed code-review responses against the rubric and enforces the Splash parity gate.
 
 ## Directory Structure
 
@@ -29,7 +29,8 @@ tests/
   golden/
     .gitkeep
     qwen4_source_dequant.json
-  bench/                    generated benchmark outputs, empty in this checkout
+  bench/                    benchmark reports, floors, scenario/scoring helpers
+    quality/                reviewed raw quality responses
 ```
 
 Referenced but absent paths:
@@ -45,7 +46,8 @@ tests/fixtures/qwen4-35b-a3b          template detection fixture referenced by s
 
 - `golden/qwen4_source_dequant.json`: golden data for Qwen4 source dequantization checks.
 - `golden/.gitkeep`: keeps the golden directory tracked when otherwise empty.
-- `bench/`: expected destination for `oxide-cli bench matrix --out tests/bench/0.3.0.json` and `cargo xtask ladder` output `quant-ladder.json`.
+- `bench/`: expected destination for `oxide-cli bench matrix --out tests/bench/0.3.0.json`, `cargo xtask ladder` output `quant-ladder.json`, `scripts/bench-compare.py` reports, `quality-rubric.json`, `quality-review.json` and `score-quality.py`.
+- `bench/quality/`: reviewed 8192-token Splash and Oxide responses used by the quality scorer (Oxide currently fails truncation/repetition validation).
 
 ## Core Concepts
 
@@ -148,7 +150,10 @@ This directory itself is fixture storage, not a test crate. Run crate tests with
 - `tests/bench/0.3.0.json` and `tests/bench/conformance-prompts.json` are absent.
 - `tests/fixtures/qwen4-35b-a3b` referenced by serve HTTP template detection tests is absent.
 - `tests/golden/qwen4_source_dequant.json` is present, but the exact heavy checkpoint tests around Qwen4 are ignored and not established here.
+- Scenario report (`tests/bench/scenarios.{json,md}`): Oxide completes 525/2K/30K prompts after the long-context fix; Splash still reuses shared prefixes while Oxide does not, and Oxide prefill is behind Splash at 2K and 30K.
 - No CI report or golden pass artifact is stored in this checkout, so pass status is determined by running the tests.
+- The reviewed quality gate passes with the final artifacts: Oxide stops at 5622 tokens with 8 valid findings and 1 false positive; Splash stops at 6383 tokens with 7 valid findings and 2 false positives.
+- Heavy test status observed on 2026-12-26: `spec_gates`, `rss_ledger`, `qsa_floor`, `long_context_qsa_floor_and_rollback_matrix` and the tiny GGUF host test pass; `batched_prefill_floor_matches_token_path` still differs at 502 tokens (half-precision prefill paths and FP16 MMA drift versus the FP32 decode path). `qwen4_floor` now reaches 24/24 greedy agreement after the tiled host-reference MoE fix and fails only because the `tests/floors/` fixture is absent. Latest 3x3 report is `tests/bench/final-3x3.{json,md}` (digest `8bfb48a1a30b1da1`): hot TG 170.7 vs Splash 156.8, hot TTFT 3.0 vs 27.4 ms, cold PP 1429.6 vs 1438.4; oxide cold TG spread/relative floor remains open, and RSS/physical sampling is unavailable in the sandbox.
 
 ## Related Documentation
 
